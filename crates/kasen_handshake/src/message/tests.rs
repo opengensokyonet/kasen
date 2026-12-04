@@ -58,14 +58,17 @@ fn a_message_is_collected_across_waits() {
         bytes: [encoded.as_slice(), &[0x14]].concat(),
         ready: false,
     };
-    let mut read =
-        core::pin::pin!(source.read_handshake_message_unpin(MessageLimits::default(), None));
     let mut cx = Context::from_waker(Waker::noop());
     let mut pending = 0;
-    let message = loop {
-        match read.as_mut().poll(&mut cx) {
-            Poll::Ready(message) => break message.unwrap(),
-            Poll::Pending => pending += 1,
+    // The call borrows the source until it is dropped.
+    let message = {
+        let mut read =
+            core::pin::pin!(source.read_handshake_message_unpin(MessageLimits::default(), None));
+        loop {
+            match read.as_mut().poll(&mut cx) {
+                Poll::Ready(message) => break message.unwrap(),
+                Poll::Pending => pending += 1,
+            }
         }
     };
     assert!(pending >= encoded.len());
