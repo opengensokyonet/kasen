@@ -11,11 +11,11 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 bytes = { version = "1.12.1", default-features = false }
 hashbrown = { version = "0.17.1", default-features = false }
-nitori_call = { git = "https://github.com/opengensokyonet/nitori", rev = "d903bb6e50b021f39bf615e7ac34d7a7c9a3b813", default-features = false }
-nitori_crypto = { git = "https://github.com/opengensokyonet/nitori", rev = "d903bb6e50b021f39bf615e7ac34d7a7c9a3b813" }
-nitori_crypto_aws_lc = { git = "https://github.com/opengensokyonet/nitori", rev = "d903bb6e50b021f39bf615e7ac34d7a7c9a3b813" }
-nitori_io = { git = "https://github.com/opengensokyonet/nitori", rev = "d903bb6e50b021f39bf615e7ac34d7a7c9a3b813", default-features = false }
-nitori_sync = { git = "https://github.com/opengensokyonet/nitori", rev = "d903bb6e50b021f39bf615e7ac34d7a7c9a3b813", default-features = false }
+nitori_call = { git = "https://github.com/opengensokyonet/nitori", rev = "8b9ad9b833b97ae6c5fe2292b16c7abc8feb182c", default-features = false }
+nitori_crypto = { git = "https://github.com/opengensokyonet/nitori", rev = "8b9ad9b833b97ae6c5fe2292b16c7abc8feb182c" }
+nitori_crypto_aws_lc = { git = "https://github.com/opengensokyonet/nitori", rev = "8b9ad9b833b97ae6c5fe2292b16c7abc8feb182c" }
+nitori_io = { git = "https://github.com/opengensokyonet/nitori", rev = "8b9ad9b833b97ae6c5fe2292b16c7abc8feb182c", default-features = false }
+nitori_sync = { git = "https://github.com/opengensokyonet/nitori", rev = "8b9ad9b833b97ae6c5fe2292b16c7abc8feb182c", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = { version = "1.15.1", default-features = false, features = ["alloc"] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["alloc"] }
