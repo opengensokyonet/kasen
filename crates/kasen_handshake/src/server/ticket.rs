@@ -682,9 +682,9 @@ mod tests {
         let clock = clock();
         let table = table(&clock, true, 16);
         let ticket = issue(&table, 1);
-        clock.advance(Duration::from_secs(3599));
+        clock.advance(Duration::from_secs(3599)).unwrap();
         assert!(now(table.open(&offered(&[&ticket]))).is_some());
-        clock.advance(Duration::from_secs(1));
+        clock.advance(Duration::from_secs(1)).unwrap();
         assert!(now(table.open(&offered(&[&ticket]))).is_none());
         assert!(table.is_empty());
     }
@@ -700,7 +700,7 @@ mod tests {
             now(slot.seal(psk(2), &nonce, 0)),
             Err(SealTicketError::TableFull)
         ));
-        clock.advance(Duration::from_secs(3600));
+        clock.advance(Duration::from_secs(3600)).unwrap();
         issue(&table, 3);
         assert_eq!(table.len(), 1);
     }

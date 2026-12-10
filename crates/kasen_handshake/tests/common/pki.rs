@@ -6,14 +6,14 @@ use super::ready;
 use kasen_handshake::{
     clock::ManualClock,
     verify::{
-        AnchorStore, NoRevocationCheck, SpkiDistrustList, SubjectPublicKey, WebPkiVerifier,
-        transparency::{EmbeddedSctPolicy, LogList, StaleLogListAction},
+        AnchorStore, NoRevocationCheck, SpkiDistrustList, SubjectPublicKey, Transparency,
+        WebPkiVerifier,
     },
 };
 use nitori_crypto::{SignatureScheme, SigningKey};
 use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
 use nitori_sync::MutexSynchronization;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use time::UtcDateTime;
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -140,29 +140,41 @@ pub fn leaf() -> Vec<u8> {
     )
 }
 
+/// An explicit no-op CT policy for tests whose synthetic certificates carry no
+/// SCTs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoTransparencyCheck;
+
+impl<C> Transparency<C> for NoTransparencyCheck {
+    type Error = !;
+
+    fn check(
+        &self,
+        _backend: &C,
+        _leaf: &[u8],
+        _issuer_spki: &[u8],
+        _now: UtcDateTime,
+    ) -> Result<(), !> {
+        Ok(())
+    }
+}
+
 pub type Verifier = WebPkiVerifier<
     AwsLcBackend,
     AnchorStore<MutexSynchronization>,
     SpkiDistrustList<MutexSynchronization>,
     NoRevocationCheck,
-    EmbeddedSctPolicy<MutexSynchronization>,
+    NoTransparencyCheck,
     Arc<ManualClock<MutexSynchronization>>,
 >;
 
 pub fn verifier(clock: &Arc<ManualClock<MutexSynchronization>>) -> Verifier {
-    // The certificates carry no SCTs: a log list past its age skips the CT
-    // check.
-    let transparency = EmbeddedSctPolicy::with_list_age(
-        LogList::new(Vec::new(), UtcDateTime::UNIX_EPOCH),
-        Duration::ZERO,
-        StaleLogListAction::SkipCheck,
-    );
     WebPkiVerifier::new(
         AwsLcBackend,
         AnchorStore::from_certificates([root().as_slice()]).unwrap(),
         SpkiDistrustList::default(),
         NoRevocationCheck,
-        transparency,
+        NoTransparencyCheck,
         Arc::clone(clock),
     )
 }

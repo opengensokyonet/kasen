@@ -464,20 +464,8 @@ pub mod codec {
         limits: MessageLimits,
         hash: Option<HashAlgorithm>,
     ) -> Result<HandshakeMessage, ReadHandshakeMessageError<F::Error>> {
-        read_expected_handshake_message(io, limits, hash, &RECEIVED_TYPES).await
+        read_message_with_filter(io, limits, hash, None).await
     }
-
-    /// Every type of [`ReceivedMessageType`].
-    const RECEIVED_TYPES: [ReceivedMessageType; 8] = [
-        ReceivedMessageType::ClientHello,
-        ReceivedMessageType::ServerHello,
-        ReceivedMessageType::EncryptedExtensions,
-        ReceivedMessageType::CertificateRequest,
-        ReceivedMessageType::Certificate,
-        ReceivedMessageType::CertificateVerify,
-        ReceivedMessageType::Finished,
-        ReceivedMessageType::NewSessionTicket,
-    ];
 
     /// The capacity a message starts with: a header alone reserves no more,
     /// whatever length it states.
@@ -493,12 +481,21 @@ pub mod codec {
         hash: Option<HashAlgorithm>,
         expected: &[ReceivedMessageType],
     ) -> Result<HandshakeMessage, ReadHandshakeMessageError<F::Error>> {
+        read_message_with_filter(io, limits, hash, Some(expected)).await
+    }
+
+    async fn read_message_with_filter<F: Read<Metadata = ()>>(
+        io: &mut impl ReceiverAccess<Family = F>,
+        limits: MessageLimits,
+        hash: Option<HashAlgorithm>,
+        expected: Option<&[ReceivedMessageType]>,
+    ) -> Result<HandshakeMessage, ReadHandshakeMessageError<F::Error>> {
         use read_handshake_message_error::*;
         let header = io.read_array::<4>().await.context(HeaderSnafu)?.value;
         let message_type = HandshakeType(header[0]);
         let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
-        let Some(received) =
-            ReceivedMessageType::new(message_type).filter(|received| expected.contains(received))
+        let Some(received) = ReceivedMessageType::new(message_type)
+            .filter(|received| expected.is_none_or(|allowed| allowed.contains(received)))
         else {
             return Err(UnexpectedMessageError { message_type }.into());
         };

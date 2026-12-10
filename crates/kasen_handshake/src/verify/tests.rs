@@ -25,7 +25,8 @@ use super::{
     der::{self, Reader},
     public_key::PublicKeyAlgorithm,
     transparency::{
-        CtLog, EmbeddedSctPolicy, LogId, LogList, LogState, StaleLogListAction, TransparencyError,
+        CtLog, EmbeddedSctPolicy, InvalidLogKeyError, LogList, LogState, StaleLogListAction,
+        TransparencyError,
     },
 };
 use crate::{
@@ -34,7 +35,7 @@ use crate::{
 };
 use bytes::Bytes;
 use core::time::Duration;
-use nitori_crypto::{Hash, HashAlgorithm, RunningHash, SignatureScheme};
+use nitori_crypto::{Hash, HashAlgorithm, SignatureScheme};
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_sync::RefCellSynchronization;
 use time::UtcDateTime;
@@ -57,18 +58,8 @@ fn at(seconds: u64) -> UtcDateTime {
     UtcDateTime::UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
-fn log_id(key: &[u8]) -> LogId {
-    let backend = AwsLcBackend;
-    let mut hash = Hash::start(
-        &backend,
-        backend.hash_algorithm(HashAlgorithm::Sha256).unwrap(),
-    );
-    hash.update(key);
-    LogId(hash.finish().as_bytes().try_into().unwrap())
-}
-
 fn log(key: &[u8], operator: &str, state: LogState) -> CtLog {
-    CtLog::new(log_id(key), key, operator, state).unwrap()
+    CtLog::new(&AwsLcBackend, key, operator, state).unwrap()
 }
 
 fn logs() -> Vec<CtLog> {
@@ -351,24 +342,61 @@ fn a_log_key_must_be_p256_or_rsa() {
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
     ed25519.extend_from_slice(&[7; 32]);
-    assert!(CtLog::new(LogId([0; 32]), &ed25519, "x", LogState::Usable).is_err());
+    assert!(matches!(
+        CtLog::new(&AwsLcBackend, &ed25519, "x", LogState::Usable),
+        Err(InvalidLogKeyError::Algorithm {
+            algorithm: PublicKeyAlgorithm::Ed25519,
+        })
+    ));
+}
+
+#[test]
+fn log_creation_requires_sha256_support() {
+    struct NoSha256Backend;
+
+    impl nitori_crypto::Issuer for NoSha256Backend {
+        type Token = ();
+    }
+
+    impl Hash for NoSha256Backend {
+        type Running = <AwsLcBackend as Hash>::Running;
+
+        fn hash_algorithm(
+            &self,
+            _algorithm: HashAlgorithm,
+        ) -> Option<nitori_crypto::Supported<Self, HashAlgorithm>> {
+            None
+        }
+
+        fn start(
+            &self,
+            _algorithm: nitori_crypto::Supported<Self, HashAlgorithm>,
+        ) -> Self::Running {
+            unreachable!("no hash algorithm is supported")
+        }
+    }
+
+    assert_eq!(
+        CtLog::new(&NoSha256Backend, XENON, "Google", LogState::Usable),
+        Err(InvalidLogKeyError::Sha256Unsupported)
+    );
 }
 
 #[test]
 fn the_ids_of_the_logs_are_those_of_the_list() {
-    // From the `log_id` fields of the list.
+    // From the `log_id` fields of the list, derived by CtLog::new from the key.
     assert_eq!(
-        log_id(XENON).0[..4],
+        log(XENON, "Google", LogState::Usable).id().0[..4],
         [0x44, 0xc2, 0xbd, 0x0c],
         "Xenon2027h1"
     );
     assert_eq!(
-        log_id(NIMBUS).0[..4],
+        log(NIMBUS, "Cloudflare", LogState::Usable).id().0[..4],
         [0x4c, 0x63, 0xdc, 0x98],
         "Nimbus2027"
     );
     assert_eq!(
-        log_id(SYCAMORE).0[..4],
+        log(SYCAMORE, "Let's Encrypt", LogState::Usable).id().0[..4],
         [0x8e, 0xca, 0x47, 0x0b],
         "Sycamore2027h1"
     );

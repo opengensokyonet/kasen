@@ -82,32 +82,42 @@ pub struct CtLog {
 }
 
 impl CtLog {
-    /// The log with `id` and the public key of the DER SubjectPublicKeyInfo
-    /// `key`, run by `operator`, in `state`.
+    /// The log with the public key of the DER SubjectPublicKeyInfo `key`,
+    /// run by `operator`, in `state`, deriving its [`LogId`] as the SHA-256
+    /// hash of `key` with `backend` (RFC 6962 §3.2).
     ///
     /// # Errors
     ///
-    /// [`InvalidLogKeyError`] when `key` is not an ECDSA P-256 or RSA key, the
-    /// two kinds RFC 6962 §2.1.4 allows.
-    pub fn new(
-        id: LogId,
+    /// [`InvalidLogKeyError`] when `key` is not an ECDSA P-256 or RSA key
+    /// (the two kinds RFC 6962 §2.1.4 allows), or when `backend` does not
+    /// support SHA-256.
+    pub fn new<C: Hash + ?Sized>(
+        backend: &C,
         key: &[u8],
         operator: impl Into<String>,
         state: LogState,
     ) -> Result<Self, InvalidLogKeyError> {
-        let key = SubjectPublicKey::from_spki(key).context(invalid_log_key::KeySnafu)?;
+        let parsed = SubjectPublicKey::from_spki(key).context(invalid_log_key::KeySnafu)?;
         if !matches!(
-            key.algorithm(),
+            parsed.algorithm(),
             PublicKeyAlgorithm::EcdsaP256 | PublicKeyAlgorithm::Rsa
         ) {
             return invalid_log_key::AlgorithmSnafu {
-                algorithm: key.algorithm(),
+                algorithm: parsed.algorithm(),
             }
             .fail();
         }
+        let sha256 = backend
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .ok_or(InvalidLogKeyError::Sha256Unsupported)?;
+        let mut hash = Hash::start(backend, sha256);
+        hash.update(key);
+        let id = <[u8; 32]>::try_from(hash.finish().as_bytes())
+            .map(LogId)
+            .map_err(|_| InvalidLogKeyError::Sha256Unsupported)?;
         Ok(Self {
             id,
-            key,
+            key: parsed,
             operator: operator.into(),
             state,
         })
@@ -155,6 +165,9 @@ pub enum InvalidLogKeyError {
         /// The key's algorithm.
         algorithm: PublicKeyAlgorithm,
     },
+    /// The backend does not hash with SHA-256, which logs use for their identity.
+    #[snafu(display("backend does not support SHA-256"))]
+    Sha256Unsupported,
 }
 
 /// The logs a client trusts, as of the time the list was published.

@@ -493,6 +493,11 @@ impl<C, A, D, R, T, K> WebPkiVerifier<C, A, D, R, T, K> {
         &self.distrust
     }
 
+    /// The revocation check, for updating its data.
+    pub fn revocation(&self) -> &R {
+        &self.revocation
+    }
+
     /// The CT check, for updating its data.
     pub fn transparency(&self) -> &T {
         &self.transparency

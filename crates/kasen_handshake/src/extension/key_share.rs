@@ -5,7 +5,7 @@
 //! a HelloRetryRequest it is the `NamedGroup` the server selected.
 
 use crate::{vector::LengthOutOfRangeError, width::Width};
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 use nitori_crypto::NamedGroup;
 use snafu::{ResultExt, Snafu};
 
@@ -98,11 +98,9 @@ impl<C> ClientShares<C> {
 
 /// Checks that no two entries share a group.
 fn check_groups<C>(entries: &[KeyShareEntry<C>]) -> Result<(), DuplicateGroupError> {
-    for (index, entry) in entries.iter().enumerate() {
-        if entries[..index]
-            .iter()
-            .any(|seen| seen.group == entry.group)
-        {
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.group.get()) {
             return Err(DuplicateGroupError { group: entry.group });
         }
     }
@@ -289,5 +287,51 @@ pub mod codec {
                 entry.encode(dst);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ClientShares, DuplicateGroupError, InvalidClientSharesError, KeyShareEntry,
+        codec::{ReadClientSharesError, read_client_shares},
+    };
+    use nitori_crypto::NamedGroup;
+
+    #[test]
+    fn duplicate_groups_are_rejected_and_many_distinct_groups_succeed() {
+        let mut wire = Vec::new();
+        let count = 2_000u16;
+        let payload_len = count * 5;
+        wire.extend_from_slice(&payload_len.to_be_bytes());
+        for code in 0..count {
+            wire.extend_from_slice(&code.to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.push(0xaa);
+        }
+        let shares = read_client_shares(&mut wire.as_slice()).unwrap();
+        assert_eq!(shares.entries().len(), usize::from(count));
+
+        // Append a duplicate group within the extension length limit.
+        let dup_len = (count + 1) * 5;
+        wire[0..2].copy_from_slice(&dup_len.to_be_bytes());
+        wire.extend_from_slice(&1_234u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.push(0xbb);
+        assert!(matches!(
+            read_client_shares(&mut wire.as_slice()),
+            Err(ReadClientSharesError::DuplicateGroup { source })
+                if source == DuplicateGroupError { group: NamedGroup::new(1_234) }
+        ));
+
+        let duplicate_entries = vec![
+            KeyShareEntry::new(NamedGroup::X25519, &[1u8][..]).unwrap(),
+            KeyShareEntry::new(NamedGroup::X25519, &[2u8][..]).unwrap(),
+        ];
+        assert!(matches!(
+            ClientShares::new(duplicate_entries),
+            Err(InvalidClientSharesError::DuplicateGroup { source })
+                if source == DuplicateGroupError { group: NamedGroup::X25519 }
+        ));
     }
 }

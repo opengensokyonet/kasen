@@ -28,11 +28,12 @@
 //!    [`CertificateVerifier`], and CertificateVerify, whose scheme must fit
 //!    the certificate's key; or with the PSK the server accepted, keeping
 //!    the identity the ticket recorded. It reads the server's Finished,
-//!    writes a Certificate when the server asked for one, with what the
-//!    [`ClientCertificateSelection`] presents (an empty one for
-//!    [`NoClientCertificate`](crate::client::identity::NoClientCertificate)),
-//!    and writes its own Finished: the handshake is complete, and it
-//!    returns [`ClientHandshakeCompleted`].
+//!    writes an empty Certificate when the server asked for one (currently only
+//!    [`ClientCertificateSelection<Presented = !>`], such as
+//!    [`NoClientCertificate`](crate::client::identity::NoClientCertificate), is
+//!    supported, so no client CertificateVerify is sent), and writes its own
+//!    Finished: the handshake is complete, and it returns
+//!    [`ClientHandshakeCompleted`].
 //! 4. [`read_tickets`](ClientHandshakeSteps::read_tickets) moves both
 //!    streams to 1-RTT and keeps the tickets of the NewSessionTicket
 //!    messages the server sends, for as long as it runs; a ticket that
@@ -1009,6 +1010,11 @@ enum Sent<C: TlsCrypto> {
 
 /// The start state of a client's handshake: the backend, the client's
 /// capabilities and the target, which [`ClientHandshakeSteps`] runs.
+///
+/// Currently [`ClientHandshakeSteps`] requires `P:
+/// ClientCertificateSelection<Presented = !>`, so when the server sends a
+/// `CertificateRequest`, the client always replies with an empty `Certificate`
+/// list and does not send a client `CertificateVerify`.
 pub struct ClientHandshake<B, F, K, V, P, Z, G> {
     backend: B,
     offering: F,

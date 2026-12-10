@@ -244,7 +244,7 @@ mod tests {
         let clock = TestClock::new(start());
         let store = Store::new(&clock, Duration::from_secs(300), 4);
         store.store(&target("example.com"), ticket(1, start()));
-        clock.advance(Duration::from_secs(300));
+        clock.advance(Duration::from_secs(300)).unwrap();
         assert!(store.take(&target("example.com")).is_none());
         let long = Store::new(&clock, Duration::from_secs(3600), 4);
         long.store(&target("example.com"), ticket(1, start()));
@@ -252,7 +252,7 @@ mod tests {
             &target("example.com"),
             ticket(2, start() + Duration::from_secs(250)),
         );
-        clock.advance(Duration::from_secs(400));
+        clock.advance(Duration::from_secs(400)).unwrap();
         // The newer ticket, received 450 s ago, is within its 600 s.
         assert_eq!(long.take(&target("example.com")).unwrap().ticket[0], 2);
         assert!(long.take(&target("example.com")).is_none());

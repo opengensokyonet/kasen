@@ -33,9 +33,9 @@ use crate::{
     vector::{ExcessBytesError, LengthOutOfRangeError, ReadVectorError, read_vector},
     width::Width,
 };
+use alloc::collections::BTreeSet;
 use bytes::Buf;
 use nitori_io::{SplitTo, error::IncompleteError};
-use smallvec::SmallVec;
 use snafu::{ResultExt, Snafu};
 
 pub mod alpn;
@@ -527,7 +527,7 @@ pub(crate) fn check_block<X: BlockEntry>(
 
 /// The extension types seen so far in a block.
 #[derive(Default)]
-pub(crate) struct Seen(SmallVec<[ExtensionType; 24]>);
+pub(crate) struct Seen(BTreeSet<ExtensionType>);
 
 impl Seen {
     /// Records `extension`, which must not have been seen before.
@@ -535,10 +535,9 @@ impl Seen {
         &mut self,
         extension: ExtensionType,
     ) -> Result<(), DuplicateExtensionError> {
-        if self.0.contains(&extension) {
+        if !self.0.insert(extension) {
             return Err(DuplicateExtensionError { extension });
         }
-        self.0.push(extension);
         Ok(())
     }
 }
@@ -584,5 +583,56 @@ impl<B: Buf + SplitTo> BlockReader<B> {
         let (extension, data) = read_extension_entry(&mut self.block)?;
         self.seen.insert(extension)?;
         Ok(Some((extension, data)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BlockReader, DuplicateExtensionError, ExtensionType, ReadExtensionBlockError, Seen,
+    };
+
+    #[test]
+    fn seen_rejects_duplicates_and_handles_many_distinct_types() {
+        let mut seen = Seen::default();
+        for code in 0..2_000u16 {
+            assert_eq!(seen.insert(ExtensionType::new(code)), Ok(()));
+        }
+        assert_eq!(
+            seen.insert(ExtensionType::new(1_234)),
+            Err(DuplicateExtensionError {
+                extension: ExtensionType::new(1_234),
+            })
+        );
+    }
+
+    #[test]
+    fn block_reader_accepts_many_distinct_extensions_and_rejects_duplicate() {
+        let mut block = Vec::new();
+        for code in 0..2_000u16 {
+            block.extend_from_slice(&code.to_be_bytes());
+            block.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut reader = BlockReader::new(block.as_slice());
+        let mut count = 0usize;
+        while let Some((extension, data)) = reader.next().unwrap() {
+            assert_eq!(extension, ExtensionType::new(count as u16));
+            assert!(data.is_empty());
+            count += 1;
+        }
+        assert_eq!(count, 2_000);
+
+        // Append a duplicate of an earlier extension at the end.
+        block.extend_from_slice(&999u16.to_be_bytes());
+        block.extend_from_slice(&0u16.to_be_bytes());
+        let mut reader = BlockReader::new(block.as_slice());
+        for _ in 0..2_000 {
+            reader.next().unwrap().unwrap();
+        }
+        assert!(matches!(
+            reader.next(),
+            Err(ReadExtensionBlockError::Duplicate { source })
+                if source == DuplicateExtensionError { extension: ExtensionType::new(999) }
+        ));
     }
 }

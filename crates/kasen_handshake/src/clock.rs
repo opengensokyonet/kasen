@@ -12,6 +12,7 @@
 use alloc::sync::Arc;
 use core::{fmt, time::Duration};
 use nitori_sync::{SharedState as _, Synchronization};
+use snafu::Snafu;
 use time::UtcDateTime;
 
 /// A source of the current calendar time.
@@ -44,6 +45,11 @@ impl Clock for SystemClock {
     }
 }
 
+/// Advancing a [`ManualClock`] would go past the range of [`UtcDateTime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("duration overflows clock"))]
+pub struct ClockOverflowError;
+
 /// A clock whose time moves only when it is set or advanced.
 ///
 /// The time is shared state of the family `Y`.
@@ -65,8 +71,18 @@ impl<Y: Synchronization> ManualClock<Y> {
     }
 
     /// Moves the time forward by `by`.
-    pub fn advance(&self, by: Duration) {
-        self.time.with(|now| *now += by);
+    ///
+    /// # Errors
+    ///
+    /// [`ClockOverflowError`] when `now + by` is past the range of
+    /// [`UtcDateTime`], leaving the clock unchanged.
+    pub fn advance(&self, by: Duration) -> Result<(), ClockOverflowError> {
+        let delta = time::Duration::try_from(by).map_err(|_| ClockOverflowError)?;
+        self.time.with(|now| {
+            let next = now.checked_add(delta).ok_or(ClockOverflowError)?;
+            *now = next;
+            Ok(())
+        })
     }
 }
 
@@ -92,7 +108,7 @@ pub(crate) fn elapsed(earlier: UtcDateTime, later: UtcDateTime) -> Option<Durati
 
 #[cfg(test)]
 mod tests {
-    use super::{Clock, ManualClock, elapsed};
+    use super::{Clock, ClockOverflowError, ManualClock, elapsed};
     use core::time::Duration;
     use nitori_sync::RefCellSynchronization;
     use time::UtcDateTime;
@@ -102,10 +118,26 @@ mod tests {
         let start = UtcDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let clock = ManualClock::<RefCellSynchronization>::new(start);
         assert_eq!(clock.now(), start);
-        clock.advance(Duration::from_secs(5));
+        clock.advance(Duration::from_secs(5)).unwrap();
         assert_eq!(Clock::now(&&clock), start + Duration::from_secs(5));
         clock.set(start);
         assert_eq!(clock.now(), start);
+    }
+
+    #[test]
+    fn an_overflowing_advance_leaves_the_clock_unchanged() {
+        let start = UtcDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let clock = ManualClock::<RefCellSynchronization>::new(start);
+        assert_eq!(clock.advance(Duration::MAX), Err(ClockOverflowError));
+        assert_eq!(clock.now(), start);
+
+        let near_max = UtcDateTime::MAX;
+        let max_clock = ManualClock::<RefCellSynchronization>::new(near_max);
+        assert_eq!(
+            max_clock.advance(Duration::from_secs(1)),
+            Err(ClockOverflowError)
+        );
+        assert_eq!(max_clock.now(), near_max);
     }
 
     #[cfg(feature = "std")]
