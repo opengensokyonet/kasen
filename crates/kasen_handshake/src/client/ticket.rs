@@ -78,11 +78,11 @@ impl StoredTicket {
         max_resumption_lifetime: Option<Duration>,
     ) -> bool {
         let lifetime = Duration::from_secs(u64::from(self.lifetime.seconds())).min(max_age);
-        if elapsed(self.received_at, now).is_some_and(|age| age >= lifetime) {
+        if elapsed(self.received_at, now).unwrap_or_default() >= lifetime {
             return false;
         }
         max_resumption_lifetime
-            .is_none_or(|limit| elapsed(self.authenticated_at, now).is_none_or(|age| age < limit))
+            .is_none_or(|limit| elapsed(self.authenticated_at, now).unwrap_or_default() < limit)
     }
 }
 
@@ -350,5 +350,24 @@ mod tests {
         renewed3.authenticated_at = start();
         unlimited.store(&target("example.com"), renewed3);
         assert!(unlimited.take(&target("example.com")).is_some());
+    }
+
+    #[test]
+    fn clock_rollback_does_not_fail_open_with_zero_lifetime_or_zero_resumption_window() {
+        let clock = TestClock::new(start());
+        let target = target("example.com");
+
+        let zero_window = Store::new(&clock, Duration::from_secs(3600), 4)
+            .with_max_resumption_lifetime(Some(Duration::ZERO));
+        zero_window.store(&target, ticket(1, start()));
+
+        let zero_lifetime = Store::new(&clock, Duration::from_secs(3600), 4);
+        let mut t = ticket(2, start());
+        t.lifetime = TicketLifetime::new(0).unwrap();
+        zero_lifetime.store(&target, t);
+
+        clock.set(start() - Duration::from_secs(1));
+        assert!(zero_window.take(&target).is_none());
+        assert!(zero_lifetime.take(&target).is_none());
     }
 }

@@ -24,7 +24,7 @@
 //!    [`ServerHelloReadOutcome::ServerHello`] with [`ServerHelloRead`].
 //! 3. [`write_retry_client_hello`](ClientHandshakeSteps::write_retry_client_hello)
 //!    follows a HelloRetryRequest: it generates a new key share if asked,
-//!    writes the second ClientHello without `early_data` (RFC 8446 §4.2.10),
+//!    writes the second ClientHello without `early_data` (RFC 9846 §4.3.10),
 //!    and binds any matching ticket over the transcript containing the
 //!    HelloRetryRequest.
 //! 4. [`read_retried_server_hello`](ClientHandshakeSteps::read_retried_server_hello)
@@ -1579,7 +1579,7 @@ enum EarlyOffer {
     /// The ClientHello the server answered carries `early_data`.
     Offered,
     /// The first ClientHello offered it, and the second one, after a
-    /// HelloRetryRequest, does not (RFC 8446 §4.2.10): the server rejected
+    /// HelloRetryRequest, does not (RFC 9846 §4.3.10): the server rejected
     /// it, and an `early_data` in its EncryptedExtensions is unsolicited.
     Withdrawn,
 }
@@ -2110,6 +2110,8 @@ where
                 });
         match (&application_protocols, &selected_protocol) {
             (None, None) => {}
+            // `check_extensions` already rejects ALPN when unoffered; keep this
+            // arm explicit alongside the protocol match.
             (None, Some(_)) => {
                 return Err(alert(ClientAlertError::Unsolicited {
                     extension: ExtensionType::APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
@@ -2132,6 +2134,9 @@ where
             .any(|extension| matches!(extension, EncryptedExtensionsExtension::EarlyData));
         let early_data = match (early, early_accepted) {
             (EarlyOffer::NotOffered, false) => EarlyDataOutcome::NotOffered,
+            // `check_extensions` already rejects `early_data` when unoffered
+            // (including after HRR withdrawal); keep this arm explicit in the
+            // early-data state match.
             (EarlyOffer::NotOffered | EarlyOffer::Withdrawn, true) => {
                 return Err(alert(ClientAlertError::Unsolicited {
                     extension: ExtensionType::EARLY_DATA,

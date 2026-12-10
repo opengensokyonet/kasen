@@ -110,12 +110,12 @@ impl CtLog {
         }
         let sha256 = backend
             .hash_algorithm(HashAlgorithm::Sha256)
-            .ok_or(InvalidLogKeyError::Sha256Unsupported)?;
+            .ok_or(Sha256UnsupportedError)?;
         let mut hash = Hash::start(backend, sha256);
         hash.update(key);
         let id = <[u8; 32]>::try_from(hash.finish().as_bytes())
             .map(LogId)
-            .map_err(|_| InvalidLogKeyError::Sha256Unsupported)?;
+            .map_err(|_| Sha256UnsupportedError)?;
         Ok(Self {
             id,
             key: parsed,
@@ -150,7 +150,14 @@ impl CtLog {
     }
 }
 
-/// The key of a [`CtLog`] is not one a log may have.
+/// The backend does not support SHA-256, which Certificate Transparency logs require.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("backend does not support SHA-256"))]
+pub struct Sha256UnsupportedError;
+
+/// A [`CtLog`] could not be constructed: the key could not be read, its
+/// algorithm is neither ECDSA P-256 nor RSA, or the backend does not support
+/// SHA-256.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module(invalid_log_key), visibility(pub(crate)))]
 pub enum InvalidLogKeyError {
@@ -167,8 +174,11 @@ pub enum InvalidLogKeyError {
         algorithm: PublicKeyAlgorithm,
     },
     /// The backend does not hash with SHA-256, which logs use for their identity.
-    #[snafu(display("backend does not support SHA-256"))]
-    Sha256Unsupported,
+    #[snafu(transparent)]
+    Sha256Unsupported {
+        /// The failure.
+        source: Sha256UnsupportedError,
+    },
 }
 
 /// The logs a client trusts, as of the time the list was published.
@@ -305,7 +315,7 @@ impl<C: Hash + SignatureVerify, Y: Synchronization> super::Transparency<C>
         }
         let sha256 = backend
             .hash_algorithm(HashAlgorithm::Sha256)
-            .ok_or(TransparencyError::Sha256Unsupported)?;
+            .ok_or(Sha256UnsupportedError)?;
         let leaf = Leaf::parse(leaf).context(MalformedCertificateSnafu)?;
         let mut issuer_key_hash = Hash::start(backend, sha256);
         issuer_key_hash.update(issuer_spki);
@@ -385,8 +395,11 @@ pub enum TransparencyError {
         age: Duration,
     },
     /// The backend does not hash with SHA-256, which logs use.
-    #[snafu(display("backend does not support SHA-256"))]
-    Sha256Unsupported,
+    #[snafu(transparent)]
+    Sha256Unsupported {
+        /// The failure.
+        source: Sha256UnsupportedError,
+    },
     /// The certificate's structure could not be read.
     #[snafu(display("certificate malformed"))]
     MalformedCertificate {
@@ -421,7 +434,9 @@ impl CallsForAlert for TransparencyError {
     /// and `bad_certificate` for peer certificate or SCT failures.
     fn alert(&self) -> AlertDescription {
         match self {
-            Self::StaleLogList { .. } | Self::Sha256Unsupported => AlertDescription::INTERNAL_ERROR,
+            Self::StaleLogList { .. } | Self::Sha256Unsupported { .. } => {
+                AlertDescription::INTERNAL_ERROR
+            }
             Self::MalformedCertificate { .. }
             | Self::MalformedTimestampList { .. }
             | Self::NotEnoughTimestamps { .. }

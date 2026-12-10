@@ -359,3 +359,198 @@ fn engine_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_window() 
         .unwrap();
     assert_eq!(stored.lifetime.seconds(), 1200);
 }
+
+#[test]
+fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_open_or_emit_tickets()
+{
+    let target = ServerTarget::from_host_name("example.com").unwrap();
+    let auth_time = now();
+
+    // 1. Server configured with TicketLifetime(0) emits no tickets.
+    let zero_life = endpoints_with_max_resumption(0, Some(Duration::from_secs(3600)));
+    let c_zero_life = connect_with_settings(&zero_life, Some(Duration::from_secs(3600)));
+    assert!(matches!(c_zero_life.server_end, Some(Ok(()))));
+    assert_eq!(
+        c_zero_life
+            .wire
+            .seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        0
+    );
+
+    // 2. Issue a valid ticket at `auth_time`, then roll the clock back by 1s
+    // while both endpoints enforce `max_resumption_lifetime = Some(Duration::ZERO)`.
+    let endpoints = endpoints_with_max_resumption(3600, Some(Duration::from_secs(3600)));
+    let c1 = connect_with_settings(&endpoints, Some(Duration::from_secs(3600)));
+    assert!(matches!(c1.server_end, Some(Ok(()))));
+    let saved = endpoints.client_tickets.take(&target).unwrap();
+
+    endpoints.clock.set(auth_time - Duration::from_secs(1));
+
+    // Client store with Some(Duration::ZERO) rejects on rollback (no fail-open).
+    let zero_client_map = Arc::new(
+        TakeOnceTicketMap::<_, MutexSynchronization, RandomState>::new(
+            Arc::clone(&endpoints.clock),
+            Duration::from_secs(30 * 86_400),
+            4,
+        )
+        .with_max_resumption_lifetime(Some(Duration::ZERO)),
+    );
+    zero_client_map.store(&target, saved);
+    assert!(zero_client_map.take(&target).is_none());
+
+    // Even if an unlimited client forces the ticket onto the wire, a server
+    // with `Some(Duration::ZERO)` does not fail-open on rollback and emits
+    // zero tickets.
+    let mut ep = endpoints_with_max_resumption(3600, Some(Duration::from_secs(3600)));
+    let c = connect_with_settings(&ep, Some(Duration::from_secs(3600)));
+    assert!(matches!(c.server_end, Some(Ok(()))));
+    let t = ep.client_tickets.take(&target).unwrap();
+    ep.clock.set(auth_time - Duration::from_secs(1));
+    ep.server_tickets = ep
+        .server_tickets
+        .with_max_resumption_lifetime(Some(Duration::ZERO));
+    let unlimited_client = Arc::new(
+        TakeOnceTicketMap::new(Arc::clone(&ep.clock), Duration::from_secs(30 * 86_400), 4)
+            .with_max_resumption_lifetime(None),
+    );
+    unlimited_client.store(&target, t);
+    ep.client_tickets = unlimited_client;
+    let res = connect_with_settings(&ep, Some(Duration::ZERO));
+    assert!(matches!(res.server_end, Some(Ok(()))));
+    let a = agreed(&res.server_events, &res.client_events);
+    assert!(!a.resumed);
+    assert_eq!(a.identity, ServerIdentity::Verified(leaf_key()));
+    assert_eq!(
+        res.wire
+            .seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        0
+    );
+}
+
+#[test]
+fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot() {
+    use core::future::{Ready, ready};
+    use kasen_handshake::{
+        extension::pre_shared_key::{OfferedPsks, PskIndex},
+        message::new_session_ticket::TicketNonce,
+        schedule::ResumptionPsk,
+        server::ticket::{Issuing, Resumable, Ticket, TicketPolicy, TicketSlot},
+    };
+
+    struct ZeroThenValidPolicy;
+    struct ZeroThenValidIssuing(u8);
+    struct FixedSlot(u32);
+
+    impl TicketSlot for FixedSlot {
+        type Error = !;
+        type Sealing = Ready<Result<Ticket, !>>;
+
+        fn seal<N: AsRef<[u8]>>(
+            self,
+            _psk: ResumptionPsk,
+            _nonce: &TicketNonce<N>,
+            _ticket_age_add: u32,
+        ) -> Self::Sealing {
+            ready(Ok(Ticket::new(
+                TicketLifetime::new(self.0).unwrap(),
+                Bytes::from_static(&[0x22; 16]),
+                false,
+            )
+            .unwrap()))
+        }
+    }
+
+    impl Issuing for ZeroThenValidIssuing {
+        type Slot = FixedSlot;
+        type Next<'a> = Ready<Option<FixedSlot>>;
+
+        fn next(&mut self) -> Self::Next<'_> {
+            match self.0 {
+                0 => {
+                    self.0 = 1;
+                    ready(Some(FixedSlot(0)))
+                }
+                1 => {
+                    self.0 = 2;
+                    ready(Some(FixedSlot(600)))
+                }
+                _ => ready(None),
+            }
+        }
+    }
+
+    impl TicketPolicy<&'static str> for ZeroThenValidPolicy {
+        type Issuing = ZeroThenValidIssuing;
+        type Opened = kasen_handshake::server::ticket::TableOpened<
+            &'static str,
+            MutexSynchronization,
+            RandomState,
+        >;
+        type Opening<'a, B: 'a> = Ready<Option<(PskIndex, Self::Opened)>>;
+
+        fn issuing(&self, _session: &Resumable<&'static str>) -> Self::Issuing {
+            ZeroThenValidIssuing(0)
+        }
+
+        fn open<'a, B: AsRef<[u8]> + 'a>(
+            &'a self,
+            _offered: &'a OfferedPsks<B>,
+        ) -> Self::Opening<'a, B> {
+            ready(None)
+        }
+    }
+
+    let endpoints = endpoints_with_max_resumption(3600, Some(Duration::from_secs(3600)));
+    let settings = ServerHandshakeSettings {
+        max_resumption_lifetime: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    };
+    let identity = CertifiedKey::new(vec![Bytes::from(pki::leaf())], pki::key(2)).unwrap();
+    let server = ServerHandshake::new(
+        AwsLcBackend,
+        PreferenceTable::new(
+            vec![
+                CipherSuite::TLS_AES_128_GCM_SHA256,
+                CipherSuite::TLS_AES_256_GCM_SHA384,
+            ],
+            endpoints.server_groups.clone(),
+            endpoints.group_preference,
+        ),
+        ZeroThenValidPolicy,
+        PassThroughLayers,
+        sni_targets(&endpoints),
+        identity,
+        NoCertificateRequest,
+        Arc::clone(&endpoints.clock),
+        (),
+        settings,
+    );
+    let client = client_handshake!(&endpoints, "example.com");
+    let mut server = pin!(LentCall::<ServerSide, _>::new(ServerSteps::new(
+        server,
+        MessageLimits::default()
+    )));
+    let mut client = pin!(LentCall::<ClientSide, _>::new(ClientSteps::new(client)));
+    let mut wire = Wire::new();
+    let res = run(
+        &mut wire,
+        |wire| poll_server!(server, wire),
+        |wire| {
+            let mut side = pin!(Pin::new(&mut wire.client).view());
+            client
+                .as_mut()
+                .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
+        },
+        unchanged,
+    );
+    assert!(matches!(res.server_end, Some(Ok(()))));
+    assert_eq!(
+        wire.seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        1
+    );
+    let stored = endpoints
+        .client_tickets
+        .take(&ServerTarget::from_host_name("example.com").unwrap())
+        .unwrap();
+    assert_eq!(stored.lifetime.seconds(), 600);
+}

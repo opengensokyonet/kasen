@@ -1258,8 +1258,8 @@ where
                 }
                 let state = opened.state();
                 let within_max_resumption = settings.max_resumption_lifetime.is_none_or(|limit| {
-                    elapsed(state.resumable.authenticated_at, clock.now())
-                        .is_none_or(|age| age < limit)
+                    elapsed(state.resumable.authenticated_at, clock.now()).unwrap_or_default()
+                        < limit
                 });
                 let fits = within_max_resumption
                     && state.resumable.suite.hash() == Some(suite.hash().algorithm())
@@ -1912,78 +1912,83 @@ where
             move_to::<S::Target, W, _>(host, CryptoLevel::OneRtt)?;
             state.moved_to_one_rtt = true;
         }
-        let Some(issuing) = state.issuing.as_mut() else {
-            return Ok(None);
-        };
-        if remaining_resumption_seconds(
-            state.authenticated_at,
-            state.clock.now(),
-            state.max_resumption_lifetime,
-        )
-        .is_none()
-        {
-            return Ok(None);
-        }
-        let Some(slot) = issuing.next().await else {
-            return Ok(None);
-        };
-        // invariant: eight bytes are within the 255 of a nonce.
-        let nonce = TicketNonce::new(Bytes::copy_from_slice(&state.count.to_be_bytes()))
-            .expect("an eight-byte nonce");
-        state.count += 1;
-        let ticket_age_add = match Random::random(&state.backend) {
-            Ok(bytes) => u32::from_be_bytes(bytes),
-            Err(source) => {
-                return Ok(Some((
-                    TicketWriteOutcome::Failed(TicketIssueError::Random { source }),
-                    state,
-                )));
+        loop {
+            if remaining_resumption_seconds(
+                state.authenticated_at,
+                state.clock.now(),
+                state.max_resumption_lifetime,
+            )
+            .is_none()
+            {
+                return Ok(None);
             }
-        };
-        let ticket = match slot
-            .seal(state.resumption.ticket_psk(&nonce), &nonce, ticket_age_add)
-            .await
-        {
-            Ok(ticket) => ticket,
-            Err(source) => {
-                return Ok(Some((
-                    TicketWriteOutcome::Failed(TicketIssueError::Seal { source }),
-                    state,
-                )));
+            let Some(slot) = (match state.issuing.as_mut() {
+                Some(issuing) => issuing.next().await,
+                None => return Ok(None),
+            }) else {
+                return Ok(None);
+            };
+            // invariant: eight bytes are within the 255 of a nonce.
+            let nonce = TicketNonce::new(Bytes::copy_from_slice(&state.count.to_be_bytes()))
+                .expect("an eight-byte nonce");
+            state.count += 1;
+            let ticket_age_add = match Random::random(&state.backend) {
+                Ok(bytes) => u32::from_be_bytes(bytes),
+                Err(source) => {
+                    return Ok(Some((
+                        TicketWriteOutcome::Failed(TicketIssueError::Random { source }),
+                        state,
+                    )));
+                }
+            };
+            let ticket = match slot
+                .seal(state.resumption.ticket_psk(&nonce), &nonce, ticket_age_add)
+                .await
+            {
+                Ok(ticket) => ticket,
+                Err(source) => {
+                    return Ok(Some((
+                        TicketWriteOutcome::Failed(TicketIssueError::Seal { source }),
+                        state,
+                    )));
+                }
+            };
+            if ticket.lifetime().seconds() == 0 {
+                continue;
             }
-        };
-        let Some(remaining_secs) = remaining_resumption_seconds(
-            state.authenticated_at,
-            state.clock.now(),
-            state.max_resumption_lifetime,
-        ) else {
-            return Ok(None);
-        };
-        let lifetime = if ticket.lifetime().seconds() > remaining_secs {
-            // invariant: `remaining_secs <= TicketLifetime::MAX.seconds()`.
-            TicketLifetime::new(remaining_secs)
-                .expect("remaining seconds within TicketLifetime::MAX")
-        } else {
-            ticket.lifetime()
-        };
-        let mut extensions = Vec::new();
-        if ticket.early_data() {
-            extensions.push(NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC));
+            let Some(remaining_secs) = remaining_resumption_seconds(
+                state.authenticated_at,
+                state.clock.now(),
+                state.max_resumption_lifetime,
+            ) else {
+                return Ok(None);
+            };
+            let lifetime = if ticket.lifetime().seconds() > remaining_secs {
+                // invariant: `remaining_secs <= TicketLifetime::MAX.seconds()`.
+                TicketLifetime::new(remaining_secs)
+                    .expect("remaining seconds within TicketLifetime::MAX")
+            } else {
+                ticket.lifetime()
+            };
+            let mut extensions = Vec::new();
+            if ticket.early_data() {
+                extensions.push(NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC));
+            }
+            let message = NewSessionTicket::new(
+                lifetime,
+                ticket_age_add,
+                nonce,
+                ticket.ticket().clone(),
+                extensions,
+            )
+            // invariant: `Ticket` holds 1 to 65535 bytes, and one extension fits
+            // the block.
+            .expect("a NewSessionTicket of a ticket");
+            let encoded = encode(message.encoded_len(), |sink| {
+                write_new_session_ticket(sink, &message)
+            });
+            write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
+            return Ok(Some((TicketWriteOutcome::Issued, state)));
         }
-        let message = NewSessionTicket::new(
-            lifetime,
-            ticket_age_add,
-            nonce,
-            ticket.ticket().clone(),
-            extensions,
-        )
-        // invariant: `Ticket` holds 1 to 65535 bytes, and one extension fits
-        // the block.
-        .expect("a NewSessionTicket of a ticket");
-        let encoded = encode(message.encoded_len(), |sink| {
-            write_new_session_ticket(sink, &message)
-        });
-        write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
-        Ok(Some((TicketWriteOutcome::Issued, state)))
     }
 }

@@ -25,8 +25,8 @@ use super::{
     der::{self, Reader},
     public_key::PublicKeyAlgorithm,
     transparency::{
-        CtLog, EmbeddedSctPolicy, InvalidLogKeyError, LogList, LogState, StaleLogListAction,
-        TransparencyError,
+        CtLog, EmbeddedSctPolicy, InvalidLogKeyError, LogList, LogState, Sha256UnsupportedError,
+        StaleLogListAction, TransparencyError,
     },
 };
 use crate::{
@@ -378,7 +378,9 @@ fn log_creation_requires_sha256_support() {
 
     assert_eq!(
         CtLog::new(&NoSha256Backend, XENON, "Google", LogState::Usable),
-        Err(InvalidLogKeyError::Sha256Unsupported)
+        Err(InvalidLogKeyError::Sha256Unsupported {
+            source: Sha256UnsupportedError,
+        })
     );
 }
 
@@ -466,7 +468,9 @@ fn local_transparency_failures_call_for_internal_error_and_peer_failures_for_bad
     assert_eq!(stale_err.alert(), AlertDescription::INTERNAL_ERROR);
 
     let sha256_err = VerifyCertificateChainError::<!, TransparencyError>::Transparency {
-        source: TransparencyError::Sha256Unsupported,
+        source: TransparencyError::Sha256Unsupported {
+            source: Sha256UnsupportedError,
+        },
     };
     assert_eq!(sha256_err.alert(), AlertDescription::INTERNAL_ERROR);
 
@@ -535,7 +539,7 @@ fn local_transparency_failures_call_for_internal_error_and_peer_failures_for_bad
     assert!(matches!(
         err,
         VerifyCertificateChainError::Transparency {
-            source: TransparencyError::Sha256Unsupported
+            source: TransparencyError::Sha256Unsupported { .. }
         }
     ));
     assert_eq!(err.alert(), AlertDescription::INTERNAL_ERROR);

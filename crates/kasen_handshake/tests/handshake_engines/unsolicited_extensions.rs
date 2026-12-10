@@ -3,9 +3,15 @@
 
 use super::*;
 use kasen_handshake::{
-    extension::{ExtensionType, cookie::Cookie},
+    extension::{
+        ExtensionType, UnknownExtension, cookie::Cookie,
+        signed_certificate_timestamp::SignedCertificateTimestampList,
+    },
     message::{
-        certificate::{Certificate, CertificateEntry, CertificateList, codec::write_certificate},
+        certificate::{
+            Certificate, CertificateEntry, CertificateEntryExtension, CertificateList,
+            codec::write_certificate,
+        },
         certificate_verify::{CertificateVerify, codec::write_certificate_verify},
         client_hello::codec::read_client_hello,
         encrypted_extensions::{
@@ -19,6 +25,7 @@ use kasen_handshake::{
     },
     role::Server,
     schedule::MainSecret,
+    verify::CertificateVerifier,
 };
 use nitori_crypto::SigningKey as _;
 
@@ -222,6 +229,87 @@ fn hello_retry_request_with_unsolicited_unknown_extension_fails_with_unsupported
     assert_eq!(alert_of(end), AlertDescription::UNSUPPORTED_EXTENSION);
 }
 
+/// Writes `ServerHello`, `EncryptedExtensions`, `Certificate` (`entries`),
+/// `CertificateVerify`, and `Finished` for `client_hello` in `group`,
+/// returning the `MainSecret` needed to verify the client's `Finished`.
+fn send_server_flight(
+    wire: &mut Wire,
+    group_id: NamedGroup,
+    transcript: Transcript<Server, AwsLcBackend>,
+    client_hello: &[u8],
+    cert_entries: Vec<CertificateEntry<Bytes>>,
+) -> MainSecret<Server, AwsLcBackend> {
+    let backend = AwsLcBackend;
+    let parsed = read_client_hello(&mut { client_hello }).unwrap();
+    let client_share = parsed
+        .key_share()
+        .unwrap()
+        .entries()
+        .iter()
+        .find(|entry| entry.group() == group_id)
+        .unwrap();
+    let group = backend.named_group(group_id).unwrap();
+    let exchange = KeyExchange::start(&backend, group).unwrap();
+    let sh = ServerHello::new(
+        ProtocolVersion::TLS_1_2,
+        HelloRandom([0x33; 32]),
+        LegacySessionId::EMPTY,
+        CipherSuite::TLS_AES_128_GCM_SHA256,
+        vec![
+            ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
+            ServerHelloExtension::KeyShare(
+                KeyShareEntry::new(
+                    group_id,
+                    Bytes::copy_from_slice(exchange.share().as_bytes()),
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut sh_bytes = Vec::new();
+    write_server_hello(&mut sh_bytes, &sh);
+    wire.server.output.levels[index(CryptoLevel::Initial)].extend_from_slice(&sh_bytes);
+
+    let shared = exchange.complete(client_share.key_exchange()).unwrap();
+    let (hs, _) = transcript
+        .add(client_hello)
+        .early_secret()
+        .server_hello(shared, &sh_bytes);
+
+    let ee = EncryptedExtensions::new(vec![
+        EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(h3()),
+        EncryptedExtensionsExtension::QuicTransportParameters(
+            OpaqueData::new(Bytes::from_static(b"server parameters")).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let mut ee_bytes = Vec::new();
+    write_encrypted_extensions(&mut ee_bytes, &ee);
+    wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(&ee_bytes);
+
+    let cert = Certificate::new(Bytes::new(), CertificateList::X509(cert_entries)).unwrap();
+    let mut cert_bytes = Vec::new();
+    write_certificate(&mut cert_bytes, &cert);
+    wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(&cert_bytes);
+
+    let hs = hs.add(&ee_bytes).add(&cert_bytes);
+    let content = hs.certificate_verify_content();
+    let sig = ready(pki::key(2).sign(SignatureScheme::ED25519, content.as_bytes())).unwrap();
+    let cv = CertificateVerify::new(
+        SignatureScheme::ED25519,
+        Bytes::copy_from_slice(sig.as_bytes()),
+    )
+    .unwrap();
+    let mut cv_bytes = Vec::new();
+    write_certificate_verify(&mut cv_bytes, &cv);
+    wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(&cv_bytes);
+
+    let (main, finished, _) = hs.add(&cv_bytes).server_finished();
+    wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(finished.encoded());
+    main
+}
+
 /// Scripted server that sends a HelloRetryRequest carrying `cookie` (and
 /// `key_share(SECP256R1)`), verifies the second ClientHello echoes `cookie`,
 /// and completes the handshake.
@@ -279,84 +367,13 @@ impl CookieRetryServer {
                     _ => None,
                 });
                 assert_eq!(echoed_cookie, Some(&cookie_bytes[..]));
-                let client_share = parsed
-                    .key_share()
-                    .unwrap()
-                    .entries()
-                    .iter()
-                    .find(|entry| entry.group() == NamedGroup::SECP256R1)
-                    .unwrap();
-
-                let group = backend.named_group(NamedGroup::SECP256R1).unwrap();
-                let exchange = KeyExchange::start(&backend, group).unwrap();
-                let sh = ServerHello::new(
-                    ProtocolVersion::TLS_1_2,
-                    HelloRandom([0x33; 32]),
-                    LegacySessionId::EMPTY,
-                    CipherSuite::TLS_AES_128_GCM_SHA256,
-                    vec![
-                        ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
-                        ServerHelloExtension::KeyShare(
-                            KeyShareEntry::new(
-                                NamedGroup::SECP256R1,
-                                Bytes::copy_from_slice(exchange.share().as_bytes()),
-                            )
-                            .unwrap(),
-                        ),
-                    ],
-                )
-                .unwrap();
-                let mut sh_bytes = Vec::new();
-                write_server_hello(&mut sh_bytes, &sh);
-                wire.server.output.levels[index(CryptoLevel::Initial)].extend_from_slice(&sh_bytes);
-
-                let shared = exchange.complete(client_share.key_exchange()).unwrap();
-                let (hs, _) = transcript
-                    .add(&ch2)
-                    .early_secret()
-                    .server_hello(shared, &sh_bytes);
-
-                let ee = EncryptedExtensions::new(vec![
-                    EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(h3()),
-                    EncryptedExtensionsExtension::QuicTransportParameters(
-                        OpaqueData::new(Bytes::from_static(b"server parameters")).unwrap(),
-                    ),
-                ])
-                .unwrap();
-                let mut ee_bytes = Vec::new();
-                write_encrypted_extensions(&mut ee_bytes, &ee);
-                wire.server.output.levels[index(CryptoLevel::Handshake)]
-                    .extend_from_slice(&ee_bytes);
-
-                let cert = Certificate::new(
-                    Bytes::new(),
-                    CertificateList::X509(vec![
-                        CertificateEntry::new(Bytes::from(pki::leaf()), Vec::new()).unwrap(),
-                    ]),
-                )
-                .unwrap();
-                let mut cert_bytes = Vec::new();
-                write_certificate(&mut cert_bytes, &cert);
-                wire.server.output.levels[index(CryptoLevel::Handshake)]
-                    .extend_from_slice(&cert_bytes);
-
-                let hs = hs.add(&ee_bytes).add(&cert_bytes);
-                let content = hs.certificate_verify_content();
-                let sig =
-                    ready(pki::key(2).sign(SignatureScheme::ED25519, content.as_bytes())).unwrap();
-                let cv = CertificateVerify::new(
-                    SignatureScheme::ED25519,
-                    Bytes::copy_from_slice(sig.as_bytes()),
-                )
-                .unwrap();
-                let mut cv_bytes = Vec::new();
-                write_certificate_verify(&mut cv_bytes, &cv);
-                wire.server.output.levels[index(CryptoLevel::Handshake)]
-                    .extend_from_slice(&cv_bytes);
-
-                let (main, finished, _) = hs.add(&cv_bytes).server_finished();
-                wire.server.output.levels[index(CryptoLevel::Handshake)]
-                    .extend_from_slice(finished.encoded());
+                let main = send_server_flight(
+                    wire,
+                    NamedGroup::SECP256R1,
+                    transcript,
+                    &ch2,
+                    vec![CertificateEntry::new(Bytes::from(pki::leaf()), Vec::new()).unwrap()],
+                );
                 *self = Self::ClientFinished(Box::new(main));
                 Poll::Ready(ControlFlow::Continue(()))
             }
@@ -534,4 +551,162 @@ fn server_certificate_with_unsolicited_sct_fails_with_unsupported_extension() {
         "{end:?}"
     );
     assert_eq!(alert_of(end), AlertDescription::UNSUPPORTED_EXTENSION);
+}
+
+#[test]
+fn server_intermediate_certificate_with_unsolicited_extension_fails_with_unsupported_extension() {
+    let endpoints = Endpoints::new();
+    let connection = connect!(&endpoints, Wire::new(), "example.com", |from,
+                                                                       level,
+                                                                       bytes: &mut Vec<
+        u8,
+    >| {
+        if from == Sender::Server && level == CryptoLevel::Handshake {
+            patch_message(bytes, HandshakeType::CERTIFICATE, |msg| {
+                let leaf = CertificateEntry::new(Bytes::from(pki::leaf()), Vec::new()).unwrap();
+                let intermediate = CertificateEntry::new(
+                    Bytes::from(pki::root()),
+                    vec![CertificateEntryExtension::Unknown(
+                        UnknownExtension::new(ExtensionType::new(0x7777), Bytes::new()).unwrap(),
+                    )],
+                )
+                .unwrap();
+                let cert = Certificate::new(
+                    Bytes::new(),
+                    CertificateList::X509(vec![leaf, intermediate]),
+                )
+                .unwrap();
+                msg.clear();
+                write_certificate(msg, &cert);
+            });
+        }
+    });
+    let end = connection.client_end;
+    assert!(
+        matches!(
+            end.as_ref().and_then(|end| end.as_ref().err()?.failure()),
+            Some(ClientAlertError::Unsolicited { extension }) if *extension == ExtensionType::new(0x7777)
+        ),
+        "{end:?}"
+    );
+    assert_eq!(alert_of(end), AlertDescription::UNSUPPORTED_EXTENSION);
+}
+
+struct SctRequestingVerifier(pki::Verifier);
+
+impl CertificateVerifier for SctRequestingVerifier {
+    type Error = <pki::Verifier as CertificateVerifier>::Error;
+    type Verifying<'a> = <pki::Verifier as CertificateVerifier>::Verifying<'a>;
+
+    fn support(&self) -> kasen_handshake::client::offering::VerifierSupport {
+        let base = self.0.support();
+        kasen_handshake::client::offering::VerifierSupport::new(
+            base.signature_schemes().to_vec(),
+            true,
+        )
+    }
+
+    fn verify<'a>(
+        &'a self,
+        target: &'a ServerTarget,
+        certificates: &'a [CertificateEntry<Bytes>],
+    ) -> Self::Verifying<'a> {
+        self.0.verify(target, certificates)
+    }
+}
+
+enum SctCertificateServer {
+    Start,
+    ClientFinished(Box<MainSecret<Server, AwsLcBackend>>),
+    Done,
+}
+
+impl SctCertificateServer {
+    fn poll(&mut self, wire: &mut Wire) -> Poll<ControlFlow<(), ()>> {
+        let backend = AwsLcBackend;
+        let hash = backend.hash_algorithm(HashAlgorithm::Sha256).unwrap();
+        match core::mem::replace(self, Self::Done) {
+            Self::Start => {
+                let Some([ch1]) = take_messages(&mut wire.server.input, CryptoLevel::Initial)
+                else {
+                    *self = Self::Start;
+                    return Poll::Pending;
+                };
+                let parsed = read_client_hello(&mut ch1.as_slice()).unwrap();
+                assert!(
+                    parsed
+                        .extensions()
+                        .iter()
+                        .any(|ext| matches!(ext, ClientHelloExtension::SignedCertificateTimestamp))
+                );
+                let sct_list =
+                    SignedCertificateTimestampList::new(vec![Bytes::from_static(&[0xaa, 0xbb])])
+                        .unwrap();
+                let main = send_server_flight(
+                    wire,
+                    NamedGroup::X25519,
+                    Transcript::<Server, _>::new(&backend, hash),
+                    &ch1,
+                    vec![
+                        CertificateEntry::new(
+                            Bytes::from(pki::leaf()),
+                            vec![CertificateEntryExtension::SignedCertificateTimestamp(
+                                sct_list,
+                            )],
+                        )
+                        .unwrap(),
+                    ],
+                );
+                *self = Self::ClientFinished(Box::new(main));
+                Poll::Ready(ControlFlow::Continue(()))
+            }
+            Self::ClientFinished(main) => {
+                let Some([finished]) =
+                    take_messages(&mut wire.server.input, CryptoLevel::Handshake)
+                else {
+                    *self = Self::ClientFinished(main);
+                    return Poll::Pending;
+                };
+                main.client_finished(&whole(&finished)).unwrap();
+                Poll::Ready(ControlFlow::Break(()))
+            }
+            Self::Done => Poll::Pending,
+        }
+    }
+}
+
+#[test]
+fn server_certificate_with_solicited_sct_succeeds() {
+    let endpoints = Endpoints::new();
+    let mut wire = Wire::new();
+    let mut server = SctCertificateServer::Start;
+    let client = ClientHandshake::new(
+        AwsLcBackend,
+        endpoints.offering.clone(),
+        Arc::clone(&endpoints.client_tickets),
+        SctRequestingVerifier(verifier(&endpoints.clock)),
+        NoClientCertificate,
+        Arc::clone(&endpoints.clock),
+        (),
+        ServerTarget::from_host_name("example.com").unwrap(),
+        Some(ProtocolNameList::new(vec![h3()]).unwrap()),
+        ClientHandshakeSettings::default(),
+    );
+    let mut client = pin!(LentCall::<ClientSide, _>::new(ClientSteps::new(client)));
+    let res = run(
+        &mut wire,
+        |wire| server.poll(wire),
+        |wire| {
+            let mut side = pin!(Pin::new(&mut wire.client).view());
+            client
+                .as_mut()
+                .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
+        },
+        unchanged,
+    );
+    assert!(matches!(res.server_end, Some(())));
+    assert!(res.client_events.iter().any(|event| matches!(
+        event,
+        ClientEvent::ServerFinishedRead(ServerFinishedRead { .. })
+    )));
 }

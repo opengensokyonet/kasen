@@ -203,10 +203,13 @@ pub trait Offering<C> {
 
 /// The outcome of one offer.
 ///
-/// Dropping the value means the server did not send a HelloRetryRequest.
+/// Dropping the value means the server did not send a HelloRetryRequest, or
+/// that the handshake failed before the server's Finished authenticated it, so
+/// any remembered retry group is not updated.
 pub trait OfferAttempt<C> {
     /// The server asked for a key share of `group` with a
-    /// HelloRetryRequest.
+    /// HelloRetryRequest, and the handshake authenticated the server's
+    /// Finished.
     fn retried(self, group: Supported<C, NamedGroup>);
 }
 

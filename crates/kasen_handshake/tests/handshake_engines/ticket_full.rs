@@ -13,6 +13,7 @@ use nitori_call::LentAccess;
 enum ObservedTicketOutcome {
     Issued,
     TableFull,
+    RandomError,
     OtherError,
 }
 
@@ -53,6 +54,9 @@ where
             TicketWriteOutcome::Failed(TicketIssueError::Seal {
                 source: SealTicketError::TableFull,
             }) => ObservedTicketOutcome::TableFull,
+            TicketWriteOutcome::Failed(TicketIssueError::Seal {
+                source: SealTicketError::Random { .. },
+            }) => ObservedTicketOutcome::RandomError,
             TicketWriteOutcome::Failed(_) => ObservedTicketOutcome::OtherError,
         };
         outcomes.lock().unwrap().push(recorded);
@@ -250,5 +254,126 @@ fn zero_capacity_with_evict_oldest_safely_reports_table_full() {
         conn.wire
             .seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
         0
+    );
+}
+
+#[test]
+fn multi_ticket_table_full_reports_failed_then_continues_remaining_slots() {
+    let mut endpoints = Endpoints::new();
+    endpoints.server_tickets = ZeroRttOnceTicketTable::new(
+        AwsLcBackend,
+        Arc::clone(&endpoints.clock),
+        3,
+        TicketLifetime::new(3600).unwrap(),
+        true,
+        1,
+    );
+
+    let (conn, outcomes) = connect_observing_tickets(&endpoints);
+    assert!(matches!(conn.server_end, Some(Ok(()))));
+    assert_eq!(
+        outcomes,
+        vec![
+            ObservedTicketOutcome::Issued,
+            ObservedTicketOutcome::TableFull,
+            ObservedTicketOutcome::TableFull,
+        ]
+    );
+    assert_eq!(
+        conn.wire
+            .seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        1
+    );
+}
+
+#[test]
+fn multi_ticket_random_failure_reports_failed_then_advances_to_issue_next_slot() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use nitori_crypto::{Random, RandomError};
+
+    #[derive(Clone)]
+    struct FailFirstRandom {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Random for FailFirstRandom {
+        fn random<const N: usize>(&self) -> Result<[u8; N], RandomError> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(RandomError);
+            }
+            AwsLcBackend.random()
+        }
+    }
+
+    let endpoints = Endpoints::new();
+    let table =
+        ZeroRttOnceTicketTable::<&'static str, _, _, MutexSynchronization, RandomState>::new(
+            FailFirstRandom {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            Arc::clone(&endpoints.clock),
+            2,
+            TicketLifetime::new(3600).unwrap(),
+            true,
+            16,
+        );
+    let server = ServerHandshake::new(
+        AwsLcBackend,
+        PreferenceTable::new(
+            vec![
+                CipherSuite::TLS_AES_128_GCM_SHA256,
+                CipherSuite::TLS_AES_256_GCM_SHA384,
+            ],
+            endpoints.server_groups.clone(),
+            endpoints.group_preference,
+        ),
+        table,
+        PassThroughLayers,
+        sni_targets(&endpoints),
+        CertifiedKey::new(vec![Bytes::from(pki::leaf())], pki::key(2)).unwrap(),
+        NoCertificateRequest,
+        Arc::clone(&endpoints.clock),
+        (),
+        ServerHandshakeSettings::default(),
+    );
+    let client = client_handshake!(&endpoints, "example.com");
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let mut server = pin!(LentCall::<ServerSide, _>::new(
+        ServerStepsCollectingTicketOutcomes::new(
+            server,
+            MessageLimits::default(),
+            Arc::clone(&outcomes),
+        )
+    ));
+    let mut client = pin!(LentCall::<ClientSide, _>::new(ClientSteps::new(client)));
+    let mut wire = Wire::new();
+    let res = run(
+        &mut wire,
+        |wire| poll_server!(server, wire),
+        |wire| {
+            let mut side = pin!(Pin::new(&mut wire.client).view());
+            client
+                .as_mut()
+                .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
+        },
+        unchanged,
+    );
+    assert!(matches!(res.server_end, Some(Ok(()))));
+    assert_eq!(
+        *outcomes.lock().unwrap(),
+        vec![
+            ObservedTicketOutcome::RandomError,
+            ObservedTicketOutcome::Issued,
+        ]
+    );
+    assert_eq!(
+        wire.seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        1
+    );
+    assert!(
+        endpoints
+            .client_tickets
+            .take(&ServerTarget::from_host_name("example.com").unwrap())
+            .is_some()
     );
 }
