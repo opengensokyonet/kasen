@@ -53,6 +53,11 @@ pub struct StoredTicket {
     /// which a connection resumed with the ticket keeps as the server's
     /// identity.
     pub identity: SubjectPublicKey,
+    /// When the client originally authenticated the server with a
+    /// certificate (not via PSK resumption). Resumed connections inherit
+    /// this timestamp so continuous resumption is bounded by
+    /// `max_resumption_lifetime`.
+    pub authenticated_at: UtcDateTime,
 }
 
 impl StoredTicket {
@@ -66,9 +71,18 @@ impl StoredTicket {
         (age.as_millis() as u32).wrapping_add(self.ticket_age_add)
     }
 
-    fn usable_at(&self, now: UtcDateTime, max_age: Duration) -> bool {
+    fn usable_at(
+        &self,
+        now: UtcDateTime,
+        max_age: Duration,
+        max_resumption_lifetime: Option<Duration>,
+    ) -> bool {
         let lifetime = Duration::from_secs(u64::from(self.lifetime.seconds())).min(max_age);
-        elapsed(self.received_at, now).is_none_or(|age| age < lifetime)
+        if elapsed(self.received_at, now).is_some_and(|age| age >= lifetime) {
+            return false;
+        }
+        max_resumption_lifetime
+            .is_none_or(|limit| elapsed(self.authenticated_at, now).is_none_or(|age| age < limit))
     }
 }
 
@@ -78,6 +92,7 @@ impl core::fmt::Debug for StoredTicket {
             .field("suite", &self.suite)
             .field("lifetime", &self.lifetime)
             .field("received_at", &self.received_at)
+            .field("authenticated_at", &self.authenticated_at)
             .field("early_data", &self.early_data)
             .finish_non_exhaustive()
     }
@@ -126,6 +141,7 @@ impl<S: ClientTicketStore + ?Sized> ClientTicketStore for Arc<S> {
 pub struct TakeOnceTicketMap<K, Y: Synchronization, S> {
     clock: K,
     max_age: Duration,
+    max_resumption_lifetime: Option<Duration>,
     per_target: usize,
     tickets: Y::SharedState<HashMap<ServerTarget, VecDeque<StoredTicket>, S>>,
 }
@@ -133,15 +149,32 @@ pub struct TakeOnceTicketMap<K, Y: Synchronization, S> {
 impl<K, Y: Synchronization, S> TakeOnceTicketMap<K, Y, S> {
     /// The most targets the store keeps tickets for.
     pub const TARGET_CAPACITY: usize = 1024;
+
+    /// The default maximum time after full authentication during which
+    /// stored tickets remain usable across continuous resumptions: 7 days.
+    pub const DEFAULT_MAX_RESUMPTION_LIFETIME: Duration = Duration::from_secs(7 * 86_400);
+
+    /// Sets the maximum time after full authentication during which stored
+    /// tickets remain usable, or `None` for no limit.
+    pub fn with_max_resumption_lifetime(
+        mut self,
+        max_resumption_lifetime: Option<Duration>,
+    ) -> Self {
+        self.max_resumption_lifetime = max_resumption_lifetime;
+        self
+    }
 }
 
 impl<K, Y: Synchronization, S: BuildHasher + Default> TakeOnceTicketMap<K, Y, S> {
-    /// A store that hands out tickets younger than `max_age` and keeps at
-    /// most `per_target` of them for each target.
+    /// A store that hands out tickets younger than `max_age` (and within
+    /// `Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME)` of full
+    /// authentication) and keeps at most `per_target` of them for each
+    /// target.
     pub fn new(clock: K, max_age: Duration, per_target: usize) -> Self {
         Self {
             clock,
             max_age,
+            max_resumption_lifetime: Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME),
             per_target,
             tickets: Y::share(HashMap::default()),
         }
@@ -156,7 +189,7 @@ impl<K: Clock, Y: Synchronization, S: BuildHasher> ClientTicketStore
         self.tickets.with(|tickets| {
             let queue = tickets.get_mut(target)?;
             let found = core::iter::from_fn(|| queue.pop_back())
-                .find(|ticket| ticket.usable_at(now, self.max_age));
+                .find(|ticket| ticket.usable_at(now, self.max_age, self.max_resumption_lifetime));
             if queue.is_empty() {
                 tickets.remove(target);
             }
@@ -225,6 +258,7 @@ mod tests {
             application_protocol: None,
             transport_parameters: Bytes::new(),
             identity: SubjectPublicKey::from_spki(ED25519_SPKI).unwrap(),
+            authenticated_at: received_at,
         }
     }
 
@@ -285,5 +319,36 @@ mod tests {
             ticket.obfuscated_ticket_age(start() - Duration::from_secs(1)),
             0xffff_ff00
         );
+    }
+
+    #[test]
+    fn tickets_past_max_resumption_lifetime_are_dropped_unless_unlimited() {
+        let clock = TestClock::new(start());
+        let store = Store::new(&clock, Duration::from_secs(3600), 4)
+            .with_max_resumption_lifetime(Some(Duration::from_secs(500)));
+
+        // Received at +400s with a 600s ticket lifetime, but authenticated at `start()`.
+        let mut renewed = ticket(1, start() + Duration::from_secs(400));
+        renewed.authenticated_at = start();
+        store.store(&target("example.com"), renewed);
+
+        clock.advance(Duration::from_secs(499)).unwrap();
+        assert!(store.take(&target("example.com")).is_some());
+
+        let mut renewed2 = ticket(2, start() + Duration::from_secs(400));
+        renewed2.authenticated_at = start();
+        store.store(&target("example.com"), renewed2);
+        clock.advance(Duration::from_secs(1)).unwrap();
+        // Still within ticket's own 600s lifetime (only 100s since received_at),
+        // but past 500s since authenticated_at.
+        assert!(store.take(&target("example.com")).is_none());
+
+        // With `None`, total auth age is unbounded; only `received_at` + `min(lifetime, max_age)` applies.
+        let unlimited =
+            Store::new(&clock, Duration::from_secs(3600), 4).with_max_resumption_lifetime(None);
+        let mut renewed3 = ticket(3, start() + Duration::from_secs(400));
+        renewed3.authenticated_at = start();
+        unlimited.store(&target("example.com"), renewed3);
+        assert!(unlimited.take(&target("example.com")).is_some());
     }
 }

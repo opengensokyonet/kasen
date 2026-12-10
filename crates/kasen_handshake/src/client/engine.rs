@@ -859,6 +859,7 @@ fn stored_ticket<B: TlsCrypto>(
     resumption: &ResumptionSecret<Client, B>,
     suite: CipherSuite,
     received_at: time::UtcDateTime,
+    authenticated_at: time::UtcDateTime,
     early_data: bool,
     selected_protocol: Option<&ProtocolName<Bytes>>,
     peer_parameters: &Bytes,
@@ -879,6 +880,7 @@ fn stored_ticket<B: TlsCrypto>(
         }),
         transport_parameters: Bytes::copy_from_slice(peer_parameters),
         identity: identity.clone(),
+        authenticated_at,
     }
 }
 
@@ -1192,6 +1194,7 @@ pub struct ClientHandshakeCompletedState<B: TlsCrypto, K, Z> {
     selected_protocol: Option<ProtocolName<Bytes>>,
     peer_parameters: Bytes,
     ticket_identity: SubjectPublicKey,
+    authenticated_at: time::UtcDateTime,
     resumption: ResumptionSecret<Client, B>,
 }
 
@@ -1814,8 +1817,13 @@ where
         let exporter = master.exporter();
         let (resumption, finished) = master.client_finished();
         write_message::<W, _>(host, finished.encoded()).await?;
-        let ticket_identity = match &identity {
-            ServerIdentity::Verified(key) | ServerIdentity::Resumed(key) => key.clone(),
+        let (ticket_identity, authenticated_at) = match &identity {
+            ServerIdentity::Verified(key) => (key.clone(), clock.now()),
+            ServerIdentity::Resumed(key) => {
+                // invariant: `ServerIdentity::Resumed` comes from `ticket`.
+                let ticket = ticket.as_ref().expect("the ticket of the selected PSK");
+                (key.clone(), ticket.ticket.authenticated_at)
+            }
         };
         let completed = ClientHandshakeCompleted {
             secrets: one_rtt,
@@ -1833,6 +1841,7 @@ where
             selected_protocol,
             peer_parameters,
             ticket_identity,
+            authenticated_at,
             resumption,
         };
         Ok((completed, state))
@@ -1851,6 +1860,7 @@ where
             selected_protocol,
             peer_parameters,
             ticket_identity,
+            authenticated_at,
             resumption,
         } = state;
         move_to::<W, _>(host, CryptoLevel::OneRtt)?;
@@ -1904,6 +1914,7 @@ where
                     &resumption,
                     suite.suite(),
                     clock.now(),
+                    authenticated_at,
                     early_data,
                     selected_protocol.as_ref(),
                     &peer_parameters,
@@ -2061,6 +2072,7 @@ mod tests {
                 &parsed_nst,
                 &resumption,
                 CipherSuite::TLS_AES_128_GCM_SHA256,
+                now,
                 now,
                 true,
                 Some(&selected_protocol),

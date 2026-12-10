@@ -28,7 +28,7 @@
 //! [`CertificateVerifier`] itself.
 
 use crate::{
-    alert::AlertDescription,
+    alert::{AlertDescription, CallsForAlert},
     client::{ServerTarget, offering::VerifierSupport},
     clock::Clock,
     message::certificate::CertificateEntry,
@@ -103,7 +103,7 @@ pub trait Distrust {
 /// A revocation check of a verified path.
 pub trait Revocation {
     /// A failure: the path is revoked, or its status cannot be told.
-    type Error: core::error::Error + 'static;
+    type Error: core::error::Error + CallsForAlert + 'static;
 
     /// Checks `path`.
     ///
@@ -117,7 +117,7 @@ pub trait Revocation {
 /// `C`.
 pub trait Transparency<C> {
     /// A failure.
-    type Error: core::error::Error + 'static;
+    type Error: core::error::Error + CallsForAlert + 'static;
 
     /// Checks `leaf`, a DER certificate, issued by the holder of
     /// `issuer_spki`, a DER SubjectPublicKeyInfo, at `now`.
@@ -681,8 +681,8 @@ where
 #[snafu(module(verify_certificate_chain_error), visibility(pub(crate)))]
 pub enum VerifyCertificateChainError<R, T>
 where
-    R: core::error::Error + 'static,
-    T: core::error::Error + 'static,
+    R: core::error::Error + CallsForAlert + 'static,
+    T: core::error::Error + CallsForAlert + 'static,
 {
     /// The Certificate message has no certificate.
     #[snafu(display("server sent no certificate"))]
@@ -736,14 +736,15 @@ where
 
 impl<R, T> VerifyCertificateChainError<R, T>
 where
-    R: core::error::Error + 'static,
-    T: core::error::Error + 'static,
+    R: core::error::Error + CallsForAlert + 'static,
+    T: core::error::Error + CallsForAlert + 'static,
 {
     /// The alert the failure calls for: decode_error for an empty
     /// Certificate (RFC 9846 §4.5.1.3); certificate_expired, unknown_ca or
     /// certificate_revoked when webpki reports that cause; unsupported
-    /// certificate for a key this crate does not use; certificate_revoked
-    /// for the revocation check; bad_certificate otherwise.
+    /// certificate for a key this crate does not use; the alert named by
+    /// `source` for revocation or transparency failures; bad_certificate
+    /// otherwise.
     pub fn alert(&self) -> AlertDescription {
         match self {
             Self::NoCertificate => AlertDescription::DECODE_ERROR,
@@ -755,20 +756,20 @@ where
                 webpki::Error::CertRevoked => AlertDescription::CERTIFICATE_REVOKED,
                 _ => AlertDescription::BAD_CERTIFICATE,
             },
-            Self::Revocation { .. } => AlertDescription::CERTIFICATE_REVOKED,
+            Self::Revocation { source } => source.alert(),
+            Self::Transparency { source } => source.alert(),
             Self::LeafKey { .. } => AlertDescription::UNSUPPORTED_CERTIFICATE,
-            Self::EndEntity { .. }
-            | Self::Distrusted { .. }
-            | Self::Transparency { .. }
-            | Self::Name { .. } => AlertDescription::BAD_CERTIFICATE,
+            Self::EndEntity { .. } | Self::Distrusted { .. } | Self::Name { .. } => {
+                AlertDescription::BAD_CERTIFICATE
+            }
         }
     }
 }
 
-impl<R, T> crate::alert::CallsForAlert for VerifyCertificateChainError<R, T>
+impl<R, T> CallsForAlert for VerifyCertificateChainError<R, T>
 where
-    R: core::error::Error + 'static,
-    T: core::error::Error + 'static,
+    R: core::error::Error + CallsForAlert + 'static,
+    T: core::error::Error + CallsForAlert + 'static,
 {
     fn alert(&self) -> AlertDescription {
         VerifyCertificateChainError::alert(self)

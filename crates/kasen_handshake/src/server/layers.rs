@@ -19,41 +19,111 @@
 //! handshake began, such as by a server that decided what to do with the
 //! connection, and opens a second one with the layers it wraps.
 
-use crate::message::{HandshakeMessage, client_hello::ClientHello};
+use crate::{
+    message::{
+        HandshakeMessage,
+        client_hello::{
+            ClientHello,
+            codec::{ReadClientHelloError, read_client_hello},
+        },
+    },
+    server::engine::FirstClientHello,
+};
 use bytes::Bytes;
 use core::future::{Future, Ready, ready};
 use nitori_sync::{SharedState as _, Synchronization};
 
-/// The ClientHello a handshake continues with, after its layers.
-pub trait AcceptedHello {
-    /// The encoding of the ClientHello, which goes into the transcript.
-    fn encoded(&self) -> &HandshakeMessage;
+/// A decoded and validated ClientHello together with layer state `S`.
+///
+/// The encoded message and decoded [`ClientHello`] are private and only
+/// constructed together (by decoding from one [`HandshakeMessage`] or from a
+/// [`FirstClientHello`]), so `encoded` and `client_hello` are guaranteed to
+/// refer to the same message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedHello<S = ()> {
+    encoded: HandshakeMessage,
+    client_hello: ClientHello<Bytes>,
+    state: S,
+}
 
-    /// The ClientHello.
-    fn client_hello(&self) -> &ClientHello<Bytes>;
+impl<S> AcceptedHello<S> {
+    /// Decodes `encoded` as a ClientHello and attaches `state`.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadClientHelloError`] if `encoded` is not a valid ClientHello
+    /// message.
+    pub fn decode(encoded: HandshakeMessage, state: S) -> Result<Self, ReadClientHelloError> {
+        let client_hello = read_client_hello(&mut encoded.encoded().clone())?;
+        Ok(Self {
+            encoded,
+            client_hello,
+            state,
+        })
+    }
+
+    /// Wraps a previously decoded [`FirstClientHello`] together with `state`.
+    pub fn from_first(first: FirstClientHello, state: S) -> Self {
+        let (encoded, client_hello) = first.into_parts();
+        Self {
+            encoded,
+            client_hello,
+            state,
+        }
+    }
+
+    /// Replaces the layer state while preserving the validated message and
+    /// decoded ClientHello.
+    pub fn with_state<U>(self, state: U) -> AcceptedHello<U> {
+        AcceptedHello {
+            encoded: self.encoded,
+            client_hello: self.client_hello,
+            state,
+        }
+    }
+
+    /// The encoding of the ClientHello, which goes into the transcript.
+    pub fn encoded(&self) -> &HandshakeMessage {
+        &self.encoded
+    }
+
+    /// The decoded ClientHello.
+    pub fn client_hello(&self) -> &ClientHello<Bytes> {
+        &self.client_hello
+    }
+
+    /// The layer state carried by this opening.
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    /// Consumes the wrapper and returns its layer state.
+    pub fn into_state(self) -> S {
+        self.state
+    }
 }
 
 /// How a server opens the layers of a ClientHello.
 pub trait HelloLayers {
-    /// The ClientHello after its layers.
-    type Accepted: AcceptedHello;
+    /// Layer state carried from the first ClientHello to the second after a
+    /// HelloRetryRequest (for example, ECH retry state).
+    type State;
 
     /// A failure to open.
     type Error;
 
     /// Opening in progress.
-    type Opening<'a>: Future<Output = Result<Self::Accepted, Self::Error>> + 'a
+    type Opening<'a>: Future<Output = Result<AcceptedHello<Self::State>, Self::Error>> + 'a
     where
         Self: 'a;
 
-    /// Opens `hello`, received as `encoded`. `first` is `None` for the
-    /// first ClientHello of a connection, and for the second, sent after a
-    /// HelloRetryRequest, what opening the first gave.
+    /// Opens `hello`. `first` is `None` for the first ClientHello of a
+    /// connection, and for the second, sent after a HelloRetryRequest, what
+    /// opening the first gave.
     fn open<'a>(
         &'a self,
-        encoded: HandshakeMessage,
-        hello: ClientHello<Bytes>,
-        first: Option<&'a Self::Accepted>,
+        hello: AcceptedHello,
+        first: Option<&'a AcceptedHello<Self::State>>,
     ) -> Self::Opening<'a>;
 }
 
@@ -61,36 +131,18 @@ pub trait HelloLayers {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PassThroughLayers;
 
-/// A ClientHello handed over as it came, by [`PassThroughLayers`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PassThroughHello {
-    encoded: HandshakeMessage,
-    hello: ClientHello<Bytes>,
-}
-
-impl AcceptedHello for PassThroughHello {
-    fn encoded(&self) -> &HandshakeMessage {
-        &self.encoded
-    }
-
-    fn client_hello(&self) -> &ClientHello<Bytes> {
-        &self.hello
-    }
-}
-
 impl HelloLayers for PassThroughLayers {
-    type Accepted = PassThroughHello;
+    type State = ();
     type Error = !;
-    type Opening<'a> = Ready<Result<PassThroughHello, !>>;
+    type Opening<'a> = Ready<Result<AcceptedHello, !>>;
 
     /// Hands `hello` over; `first` changes nothing.
     fn open<'a>(
         &'a self,
-        encoded: HandshakeMessage,
-        hello: ClientHello<Bytes>,
-        _first: Option<&'a PassThroughHello>,
+        hello: AcceptedHello,
+        _first: Option<&'a AcceptedHello>,
     ) -> Self::Opening<'a> {
-        ready(Ok(PassThroughHello { encoded, hello }))
+        ready(Ok(hello))
     }
 }
 
@@ -102,14 +154,14 @@ impl HelloLayers for PassThroughLayers {
 /// opening, as the handshake hands it over. The opening waits as shared
 /// state of the family `Y`.
 pub struct PreopenedLayers<L: HelloLayers, Y: Synchronization> {
-    preopened: Y::SharedState<Option<L::Accepted>>,
+    preopened: Y::SharedState<Option<AcceptedHello<L::State>>>,
     layers: L,
 }
 
 impl<L: HelloLayers, Y: Synchronization> PreopenedLayers<L, Y> {
     /// Layers that hand over `preopened` first, and open with `layers`
     /// after.
-    pub fn new(preopened: L::Accepted, layers: L) -> Self {
+    pub fn new(preopened: AcceptedHello<L::State>, layers: L) -> Self {
         Self {
             preopened: Y::share(Some(preopened)),
             layers,
@@ -117,16 +169,16 @@ impl<L: HelloLayers, Y: Synchronization> PreopenedLayers<L, Y> {
     }
 
     /// The opening made before the handshake, until it is handed over.
-    fn take(&self) -> Option<L::Accepted> {
+    fn take(&self) -> Option<AcceptedHello<L::State>> {
         self.preopened.with(Option::take)
     }
 }
 
 impl<L: HelloLayers, Y: Synchronization> HelloLayers for PreopenedLayers<L, Y> {
-    type Accepted = L::Accepted;
+    type State = L::State;
     type Error = L::Error;
     type Opening<'a>
-        = impl Future<Output = Result<L::Accepted, L::Error>> + 'a
+        = impl Future<Output = Result<AcceptedHello<L::State>, L::Error>> + 'a
     where
         Self: 'a;
 
@@ -136,9 +188,8 @@ impl<L: HelloLayers, Y: Synchronization> HelloLayers for PreopenedLayers<L, Y> {
     /// with `L` too.
     fn open<'a>(
         &'a self,
-        encoded: HandshakeMessage,
-        hello: ClientHello<Bytes>,
-        first: Option<&'a L::Accepted>,
+        hello: AcceptedHello,
+        first: Option<&'a AcceptedHello<L::State>>,
     ) -> Self::Opening<'a> {
         let preopened = match first {
             None => self.take(),
@@ -147,7 +198,7 @@ impl<L: HelloLayers, Y: Synchronization> HelloLayers for PreopenedLayers<L, Y> {
         async move {
             match preopened {
                 Some(accepted) => Ok(accepted),
-                None => self.layers.open(encoded, hello, first).await,
+                None => self.layers.open(hello, first).await,
             }
         }
     }
@@ -155,78 +206,184 @@ impl<L: HelloLayers, Y: Synchronization> HelloLayers for PreopenedLayers<L, Y> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AcceptedHello, HelloLayers, PassThroughHello, PassThroughLayers, PreopenedLayers};
-    use crate::test_support::{
-        VERSIONS, client_hello, extension, ready_now, received_client_hello,
+    use super::{AcceptedHello, HelloLayers, PassThroughLayers, PreopenedLayers};
+    use crate::{
+        engine::{CryptoInput, CryptoLevel},
+        message::{
+            HandshakeType, MessageLimits, client_hello::codec::ReadClientHelloError,
+            codec::ReadHandshakeMessageHostExt as _,
+        },
+        server::engine::ReadFirstClientHello,
+        test_support::{VERSIONS, client_hello, extension, message, ready_now},
     };
+    use bytes::BufMut;
+    use core::{
+        future::ready,
+        num::NonZeroUsize,
+        pin::{Pin, pin},
+        task::{Context, Poll, Waker},
+    };
+    use nitori_call::{LentCall, Receiver};
+    use nitori_io::{Read, ReadSegment};
+    use std::sync::Mutex;
+
+    struct ByteInput(Vec<u8>);
+
+    nitori_call::family_receiver!(impl [] for ByteInput);
+
+    impl Read for ByteInput {
+        type Error = !;
+        type Metadata = ();
+
+        fn poll_read<'visit, Output: BufMut + ?Sized>(
+            host: Pin<&mut Self::ReceiverView<'visit>>,
+            _cx: &mut Context<'_>,
+            destination: &mut Output,
+        ) -> Poll<Result<Option<ReadSegment<()>>, Self::Error>>
+        where
+            Self: 'visit,
+        {
+            let input = host.get_pin_mut().get_mut();
+            let count = input.0.len().min(destination.remaining_mut());
+            let Some(non_zero) = NonZeroUsize::new(count) else {
+                return Poll::Ready(Ok(None));
+            };
+            destination.put_slice(&input.0[..count]);
+            input.0.drain(..count);
+            Poll::Ready(Ok(Some(ReadSegment {
+                count: non_zero,
+                metadata: (),
+            })))
+        }
+    }
+
+    impl CryptoInput for ByteInput {
+        type LevelError = !;
+
+        fn move_input_to<'v>(
+            _view: Pin<&mut Self::ReceiverView<'v>>,
+            _level: CryptoLevel,
+        ) -> Result<(), Self::LevelError>
+        where
+            Self: 'v,
+        {
+            Ok(())
+        }
+    }
+
+    fn decode_accepted(bytes: &[u8]) -> AcceptedHello {
+        let msg = { bytes }
+            .sync_read_handshake_message_unpin(MessageLimits::default(), None)
+            .unwrap();
+        AcceptedHello::decode(msg, ()).unwrap()
+    }
+
+    #[test]
+    fn accepted_hello_decode_and_from_first_preserve_message_and_state() {
+        let bytes = client_hello(&extension(43, VERSIONS));
+        let accepted = decode_accepted(&bytes);
+        assert_eq!(accepted.encoded().encoded().as_ref(), &bytes[..]);
+        assert_eq!(accepted.state(), &());
+
+        let with_tag = accepted.with_state(42_u32);
+        assert_eq!(with_tag.encoded().encoded().as_ref(), &bytes[..]);
+        assert_eq!(with_tag.state(), &42);
+        assert_eq!(with_tag.into_state(), 42);
+
+        // Non-ClientHello message is rejected by decode.
+        let not_hello = message(HandshakeType::SERVER_HELLO.get(), &[1, 2, 3, 4]);
+        let msg = { not_hello.as_slice() }
+            .sync_read_handshake_message_unpin(MessageLimits::default(), None)
+            .unwrap();
+        assert!(matches!(
+            AcceptedHello::decode(msg, ()),
+            Err(ReadClientHelloError::Header { .. })
+        ));
+
+        // from_first constructs AcceptedHello from FirstClientHello.
+        let mut input = ByteInput(bytes.clone());
+        let mut call = pin!(LentCall::<ByteInput, _>::new(ReadFirstClientHello::new(
+            MessageLimits::default(),
+        )));
+        let mut view = pin!(Pin::new(&mut input).view());
+        let Poll::Ready(core::ops::ControlFlow::Break(Ok(first))) = call
+            .as_mut()
+            .poll_with_views(view.as_mut(), &mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected FirstClientHello");
+        };
+        let from_first = AcceptedHello::from_first(first, "ech-state");
+        assert_eq!(from_first.encoded().encoded().as_ref(), &bytes[..]);
+        assert_eq!(from_first.state(), &"ech-state");
+    }
 
     #[test]
     fn the_hello_passes_through_as_it_came() {
         let bytes = client_hello(&extension(43, VERSIONS));
-        let (encoded, hello) = received_client_hello(&bytes);
-        let Ok(accepted) = ready_now(PassThroughLayers.open(encoded, hello.clone(), None));
+        let hello = decode_accepted(&bytes);
+        let expected_client_hello = hello.client_hello().clone();
+        let Ok(accepted) = ready_now(PassThroughLayers.open(hello, None));
         assert_eq!(accepted.encoded().encoded().as_ref(), &bytes[..]);
-        assert_eq!(accepted.client_hello(), &hello);
+        assert_eq!(accepted.client_hello(), &expected_client_hello);
     }
 
-    /// Layers that record each `first` they are given and pass the hello
-    /// through.
+    /// Layers with custom `State` that record each `first` state they are
+    /// given and pass the hello through.
     #[derive(Default)]
-    struct RecordingLayers {
-        firsts: std::sync::Mutex<Vec<Option<Vec<u8>>>>,
+    struct StatefulLayers {
+        seen_first_states: Mutex<Vec<Option<u32>>>,
     }
 
-    impl HelloLayers for RecordingLayers {
-        type Accepted = PassThroughHello;
+    impl HelloLayers for StatefulLayers {
+        type State = u32;
         type Error = !;
-        type Opening<'a> = core::future::Ready<Result<PassThroughHello, !>>;
+        type Opening<'a> = core::future::Ready<Result<AcceptedHello<u32>, !>>;
 
         fn open<'a>(
             &'a self,
-            encoded: crate::message::HandshakeMessage,
-            hello: crate::message::client_hello::ClientHello<bytes::Bytes>,
-            first: Option<&'a PassThroughHello>,
+            hello: AcceptedHello,
+            first: Option<&'a AcceptedHello<u32>>,
         ) -> Self::Opening<'a> {
-            self.firsts
+            self.seen_first_states
                 .lock()
                 .unwrap()
-                .push(first.map(|first| first.encoded().encoded().to_vec()));
-            PassThroughLayers.open(encoded, hello, None)
+                .push(first.map(|first| *first.state()));
+            let next_state = first.map_or(10, |first| first.state() + 1);
+            ready(Ok(hello.with_state(next_state)))
         }
     }
 
     #[test]
     fn preopened_layers_hand_the_first_opening_over_and_open_the_second() {
         let first_bytes = client_hello(&extension(43, VERSIONS));
-        let (encoded, hello) = received_client_hello(&first_bytes);
-        let Ok(preopened) = ready_now(PassThroughLayers.open(encoded, hello, None));
+        let preopened = decode_accepted(&first_bytes).with_state(7);
         let layers = PreopenedLayers::<_, nitori_sync::RefCellSynchronization>::new(
             preopened,
-            RecordingLayers::default(),
+            StatefulLayers::default(),
         );
 
         // The first ClientHello is the one opened before: the wrapped layers
         // are not asked.
-        let (encoded, hello) = received_client_hello(&first_bytes);
-        let Ok(first) = ready_now(layers.open(encoded, hello, None));
+        let Ok(first) = ready_now(layers.open(decode_accepted(&first_bytes), None));
         assert_eq!(first.encoded().encoded().as_ref(), &first_bytes[..]);
-        assert!(layers.layers.firsts.lock().unwrap().is_empty());
+        assert_eq!(first.state(), &7);
+        assert!(layers.layers.seen_first_states.lock().unwrap().is_empty());
 
-        // The second goes to the wrapped layers, with the first opening.
+        // The second goes to the wrapped layers, with the first opening and its state.
         let second_bytes = client_hello(&extension(43, &[6, 0x03, 0x04, 0x03, 0x03, 0x03, 0x02]));
-        let (encoded, hello) = received_client_hello(&second_bytes);
-        let Ok(second) = ready_now(layers.open(encoded, hello, Some(&first)));
+        let Ok(second) = ready_now(layers.open(decode_accepted(&second_bytes), Some(&first)));
         assert_eq!(second.encoded().encoded().as_ref(), &second_bytes[..]);
-        assert_eq!(
-            *layers.layers.firsts.lock().unwrap(),
-            [Some(first_bytes.clone())]
-        );
+        assert_eq!(second.state(), &8);
+        assert_eq!(*layers.layers.seen_first_states.lock().unwrap(), [Some(7)]);
 
         // Once handed over, a first ClientHello is opened by the wrapped
         // layers too.
-        let (encoded, hello) = received_client_hello(&second_bytes);
-        let Ok(again) = ready_now(layers.open(encoded, hello, None));
+        let Ok(again) = ready_now(layers.open(decode_accepted(&second_bytes), None));
         assert_eq!(again.encoded().encoded().as_ref(), &second_bytes[..]);
-        assert_eq!(layers.layers.firsts.lock().unwrap().len(), 2);
+        assert_eq!(again.state(), &10);
+        assert_eq!(
+            *layers.layers.seen_first_states.lock().unwrap(),
+            [Some(7), None]
+        );
     }
 }

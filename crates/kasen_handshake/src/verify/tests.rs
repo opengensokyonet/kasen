@@ -447,3 +447,244 @@ fn an_sct_counts_only_with_its_signature() {
         TransparencyError::MalformedCertificate { .. }
     ));
 }
+
+#[test]
+fn local_transparency_failures_call_for_internal_error_and_peer_failures_for_bad_certificate() {
+    use super::{Revocation, Transparency};
+    use crate::alert::CallsForAlert;
+    use nitori_crypto::SignatureVerify;
+    use webpki::VerifiedPath;
+
+    let late = at(PUBLISHED) + Policy::CHROME_MAX_LIST_AGE + Duration::from_secs(1);
+    let stale_err = verify(&verifier(policy(), late), "docsrs.com").unwrap_err();
+    assert!(matches!(
+        stale_err,
+        VerifyCertificateChainError::Transparency {
+            source: TransparencyError::StaleLogList { .. }
+        }
+    ));
+    assert_eq!(stale_err.alert(), AlertDescription::INTERNAL_ERROR);
+
+    let sha256_err = VerifyCertificateChainError::<!, TransparencyError>::Transparency {
+        source: TransparencyError::Sha256Unsupported,
+    };
+    assert_eq!(sha256_err.alert(), AlertDescription::INTERNAL_ERROR);
+
+    // Also verify through WebPkiVerifier::verify_now with a backend lacking SHA-256.
+    struct NoSha256VerifyBackend;
+
+    impl nitori_crypto::Issuer for NoSha256VerifyBackend {
+        type Token = ();
+    }
+
+    impl Hash for NoSha256VerifyBackend {
+        type Running = <AwsLcBackend as Hash>::Running;
+
+        fn hash_algorithm(
+            &self,
+            _algorithm: HashAlgorithm,
+        ) -> Option<nitori_crypto::Supported<Self, HashAlgorithm>> {
+            None
+        }
+
+        fn start(
+            &self,
+            _algorithm: nitori_crypto::Supported<Self, HashAlgorithm>,
+        ) -> Self::Running {
+            unreachable!("no hash algorithm is supported")
+        }
+    }
+
+    impl SignatureVerify for NoSha256VerifyBackend {
+        fn signature_schemes(&self) -> &[SignatureScheme] {
+            AwsLcBackend.signature_schemes()
+        }
+
+        fn signature_scheme(
+            &self,
+            scheme: SignatureScheme,
+        ) -> Option<nitori_crypto::Supported<Self, SignatureScheme>> {
+            AwsLcBackend
+                .signature_scheme(scheme)
+                .map(|_| nitori_crypto::Supported::new((), scheme))
+        }
+
+        fn verify(
+            &self,
+            scheme: nitori_crypto::Supported<Self, SignatureScheme>,
+            public_key: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), nitori_crypto::BadSignatureError> {
+            let aws_scheme = AwsLcBackend.signature_scheme(scheme.algorithm()).unwrap();
+            SignatureVerify::verify(&AwsLcBackend, aws_scheme, public_key, message, signature)
+        }
+    }
+
+    let verifier_no_sha256 = WebPkiVerifier::new(
+        NoSha256VerifyBackend,
+        AnchorStore::<RefCellSynchronization>::from_certificates([ROOT]).unwrap(),
+        SpkiDistrustList::<RefCellSynchronization>::default(),
+        NoRevocationCheck,
+        policy(),
+        ManualClock::<RefCellSynchronization>::new(at(NOW)),
+    );
+    let err = verifier_no_sha256
+        .verify_now(&target("docsrs.com"), &chain())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VerifyCertificateChainError::Transparency {
+            source: TransparencyError::Sha256Unsupported
+        }
+    ));
+    assert_eq!(err.alert(), AlertDescription::INTERNAL_ERROR);
+
+    // Peer SCT / certificate failures map to BAD_CERTIFICATE.
+    let mut two = logs();
+    two.pop();
+    let err = verify(
+        &verifier(Policy::new(LogList::new(two, at(PUBLISHED))), at(NOW)),
+        "docsrs.com",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        VerifyCertificateChainError::Transparency {
+            source: TransparencyError::NotEnoughTimestamps { .. }
+        }
+    ));
+    assert_eq!(err.alert(), AlertDescription::BAD_CERTIFICATE);
+
+    let one_operator = vec![
+        log(XENON, "Google", LogState::Usable),
+        log(NIMBUS, "Google", LogState::Usable),
+        log(SYCAMORE, "Google", LogState::Usable),
+    ];
+    let err = verify(
+        &verifier(
+            Policy::new(LogList::new(one_operator, at(PUBLISHED))),
+            at(NOW),
+        ),
+        "docsrs.com",
+    )
+    .unwrap_err();
+    assert_eq!(err.alert(), AlertDescription::BAD_CERTIFICATE);
+
+    let retired = vec![
+        log(XENON, "Google", LogState::Retired { at: at(NOW) }),
+        log(NIMBUS, "Cloudflare", LogState::Retired { at: at(NOW) }),
+        log(SYCAMORE, "Let's Encrypt", LogState::Retired { at: at(NOW) }),
+    ];
+    let err = verify(
+        &verifier(Policy::new(LogList::new(retired, at(PUBLISHED))), at(NOW)),
+        "docsrs.com",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        VerifyCertificateChainError::Transparency {
+            source: TransparencyError::NoCurrentLog
+        }
+    ));
+    assert_eq!(err.alert(), AlertDescription::BAD_CERTIFICATE);
+
+    // Custom Revocation and Transparency errors pass through their alert.
+    #[derive(Debug)]
+    struct CustomAlertError(AlertDescription);
+
+    impl core::fmt::Display for CustomAlertError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "custom alert {:?}", self.0)
+        }
+    }
+
+    impl core::error::Error for CustomAlertError {}
+
+    impl CallsForAlert for CustomAlertError {
+        fn alert(&self) -> AlertDescription {
+            self.0
+        }
+    }
+
+    struct FailingRevocation(AlertDescription);
+
+    impl Revocation for FailingRevocation {
+        type Error = CustomAlertError;
+
+        fn check(&self, _path: &VerifiedPath<'_>) -> Result<(), Self::Error> {
+            Err(CustomAlertError(self.0))
+        }
+    }
+
+    struct FailingTransparency(AlertDescription);
+
+    impl<C> Transparency<C> for FailingTransparency {
+        type Error = CustomAlertError;
+
+        fn check(
+            &self,
+            _backend: &C,
+            _leaf: &[u8],
+            _issuer_spki: &[u8],
+            _now: UtcDateTime,
+        ) -> Result<(), Self::Error> {
+            Err(CustomAlertError(self.0))
+        }
+    }
+
+    let rev_verifier = WebPkiVerifier::new(
+        AwsLcBackend,
+        AnchorStore::<RefCellSynchronization>::from_certificates([ROOT]).unwrap(),
+        SpkiDistrustList::<RefCellSynchronization>::default(),
+        FailingRevocation(AlertDescription::CERTIFICATE_REVOKED),
+        NoTransparencyCheck,
+        ManualClock::<RefCellSynchronization>::new(at(NOW)),
+    );
+    let err = rev_verifier
+        .verify_now(&target("docsrs.com"), &chain())
+        .unwrap_err();
+    assert_eq!(err.alert(), AlertDescription::CERTIFICATE_REVOKED);
+
+    let rev_internal_verifier = WebPkiVerifier::new(
+        AwsLcBackend,
+        AnchorStore::<RefCellSynchronization>::from_certificates([ROOT]).unwrap(),
+        SpkiDistrustList::<RefCellSynchronization>::default(),
+        FailingRevocation(AlertDescription::INTERNAL_ERROR),
+        NoTransparencyCheck,
+        ManualClock::<RefCellSynchronization>::new(at(NOW)),
+    );
+    let err = rev_internal_verifier
+        .verify_now(&target("docsrs.com"), &chain())
+        .unwrap_err();
+    assert_eq!(err.alert(), AlertDescription::INTERNAL_ERROR);
+
+    let ct_verifier = WebPkiVerifier::new(
+        AwsLcBackend,
+        AnchorStore::<RefCellSynchronization>::from_certificates([ROOT]).unwrap(),
+        SpkiDistrustList::<RefCellSynchronization>::default(),
+        NoRevocationCheck,
+        FailingTransparency(AlertDescription::CERTIFICATE_UNKNOWN),
+        ManualClock::<RefCellSynchronization>::new(at(NOW)),
+    );
+    let err = ct_verifier
+        .verify_now(&target("docsrs.com"), &chain())
+        .unwrap_err();
+    assert_eq!(err.alert(), AlertDescription::CERTIFICATE_UNKNOWN);
+
+    struct NoTransparencyCheck;
+
+    impl<C> Transparency<C> for NoTransparencyCheck {
+        type Error = !;
+
+        fn check(
+            &self,
+            _backend: &C,
+            _leaf: &[u8],
+            _issuer_spki: &[u8],
+            _now: UtcDateTime,
+        ) -> Result<(), !> {
+            Ok(())
+        }
+    }
+}

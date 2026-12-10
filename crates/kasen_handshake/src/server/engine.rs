@@ -34,10 +34,12 @@
 //!    reads the client's Finished: the handshake is complete, and it returns
 //!    [`ServerHandshakeCompleted`] with the exporter and the client's 1-RTT
 //!    secret, which it held back until now (RFC 9001 §5.7).
-//! 4. [`write_tickets`](ServerHandshakeSteps::write_tickets) moves both
-//!    streams to 1-RTT, issues the session tickets of its ticket policy, and
-//!    ends; it issues none when the client did not name psk_dhe_ke
-//!    (RFC 9846 §4.3.9).
+//! 4. [`write_next_ticket`](ServerHandshakeSteps::write_next_ticket) moves
+//!    both streams to 1-RTT on the first call and writes the next session
+//!    ticket of its ticket policy, returning `None` when done; it issues
+//!    none when the client did not name psk_dhe_ke (RFC 9846 §4.3.9). Individual
+//!    ticket sealing failures are returned as
+//!    [`TicketWriteOutcome::Failed`] without closing the connection.
 //!
 //! A failure ends the handshake with a [`HandshakeError`]; a ClientHello
 //! with a non-empty legacy_session_id ends it with
@@ -54,7 +56,7 @@
 //! `#[call]` cannot be written on the methods of a trait. Each step is also
 //! a `nitori_call` operation for every [`ServerHandshakeSteps`], through
 //! [`write_server_hello_step`], [`write_server_finished_step`],
-//! [`read_client_finished_step`] and [`write_tickets_step`]: `#[call]`
+//! [`read_client_finished_step`] and [`write_next_ticket_step`]: `#[call]`
 //! generates their operation structs ([`WriteServerHelloStep`] and so on),
 //! each with a `new` constructor taking the state, and their extension
 //! traits. `#[capability]` generates `ServerTransportExt` and
@@ -97,7 +99,7 @@ use crate::{
             EncryptedExtensions, EncryptedExtensionsExtension, codec::write_encrypted_extensions,
         },
         new_session_ticket::{
-            NewSessionTicket, NewSessionTicketExtension, TicketNonce,
+            NewSessionTicket, NewSessionTicketExtension, TicketLifetime, TicketNonce,
             codec::write_new_session_ticket,
         },
         server_hello::{
@@ -119,6 +121,7 @@ use crate::{
         targets::{SelectedTarget, TargetSelection},
         ticket::{
             ClientHelloKey, Issuing, Opened, Resumable, TicketPolicy, TicketSlot, TicketState,
+            remaining_resumption_seconds,
         },
     },
     vector::LengthOutOfRangeError,
@@ -189,6 +192,16 @@ pub struct ServerHandshakeSettings {
     /// the server measures for 0-RTT to be admitted (RFC 9846 §8.3); 10
     /// seconds by default.
     pub ticket_age_tolerance: Duration,
+    /// The maximum time after a full authentication that resumed
+    /// connections may continue to resume or issue tickets without
+    /// re-authenticating; 7 days by default, or `None` for no limit.
+    pub max_resumption_lifetime: Option<Duration>,
+}
+
+impl ServerHandshakeSettings {
+    /// The default maximum time over which resumed connections can continue
+    /// to issue new tickets without re-authenticating: 7 days.
+    pub const DEFAULT_MAX_RESUMPTION_LIFETIME: Duration = Duration::from_secs(7 * 86_400);
 }
 
 impl Default for ServerHandshakeSettings {
@@ -196,6 +209,7 @@ impl Default for ServerHandshakeSettings {
         Self {
             limits: MessageLimits::default(),
             ticket_age_tolerance: Duration::from_secs(10),
+            max_resumption_lifetime: Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME),
         }
     }
 }
@@ -360,6 +374,9 @@ pub trait ServerHandshakeSteps: Sized {
     /// first ClientHello converts into it.
     type AlertError: CallsForAlert + From<ReadFirstClientHelloError>;
 
+    /// A non-fatal failure when issuing a single session ticket.
+    type TicketIssueError;
+
     /// The state after the ServerHello is written.
     type ServerHelloWrittenState;
 
@@ -416,15 +433,27 @@ pub trait ServerHandshakeSteps: Sized {
         StepError<Self, W>,
     >;
 
-    /// Moves both streams to 1-RTT and writes the session tickets.
+    /// Moves both streams to 1-RTT on the first call and writes the next
+    /// session ticket, returning `None` when no more tickets are to be
+    /// issued.
     ///
     /// # Errors
     ///
-    /// As [`HandshakeError`] describes.
-    async fn write_tickets<W: ServerHandshakeCapability<Self::Target>>(
+    /// As [`HandshakeError`] describes for CRYPTO stream or level-move
+    /// failures. Individual ticket generation or sealing failures are
+    /// reported as [`TicketWriteOutcome::Failed`] without closing the
+    /// connection.
+    #[allow(clippy::type_complexity)]
+    async fn write_next_ticket<W: ServerHandshakeCapability<Self::Target>>(
         state: Self::ServerHandshakeCompletedState,
         host: &mut impl LentAccess<Family = W>,
-    ) -> Result<(), StepError<Self, W>>;
+    ) -> Result<
+        Option<(
+            TicketWriteOutcome<Self::TicketIssueError>,
+            Self::ServerHandshakeCompletedState,
+        )>,
+        StepError<Self, W>,
+    >;
 }
 
 /// How a step of `E` fails on the family `W`.
@@ -546,21 +575,56 @@ where
 }
 
 /// A step of a server's handshake as an operation: see
-/// [`ServerHandshakeSteps::write_tickets`].
+/// [`ServerHandshakeSteps::write_next_ticket`].
 ///
 /// # Errors
 ///
 /// As the step's.
 #[call]
-pub async fn write_tickets_step<W, E>(
+#[allow(clippy::type_complexity)]
+pub async fn write_next_ticket_step<W, E>(
     host: &mut impl LentAccess<Family = W>,
     state: <E as ServerHandshakeSteps>::ServerHandshakeCompletedState,
-) -> Result<(), StepError<E, W>>
+) -> Result<
+    Option<(
+        TicketWriteOutcome<<E as ServerHandshakeSteps>::TicketIssueError>,
+        <E as ServerHandshakeSteps>::ServerHandshakeCompletedState,
+    )>,
+    StepError<E, W>,
+>
 where
     E: ServerHandshakeSteps,
     W: ServerHandshakeCapability<<E as ServerHandshakeSteps>::Target>,
 {
-    E::write_tickets(state, host).await
+    E::write_next_ticket(state, host).await
+}
+
+/// How issuing a single session ticket failed without closing the connection.
+#[derive(Debug, Snafu)]
+#[snafu(module(ticket_issue_error), visibility(pub(crate)))]
+pub enum TicketIssueError<K> {
+    /// The backend gave no random bytes for `ticket_age_add`.
+    #[snafu(display("ticket random generation failed"))]
+    Random {
+        /// The failure.
+        source: RandomError,
+    },
+    /// The ticket policy could not seal the ticket.
+    #[snafu(display("ticket sealing failed"))]
+    Seal {
+        /// The failure.
+        source: K,
+    },
+}
+
+/// The outcome of trying to issue one session ticket in
+/// [`ServerHandshakeSteps::write_next_ticket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketWriteOutcome<E> {
+    /// One `NewSessionTicket` was written to the 1-RTT CRYPTO stream.
+    Issued,
+    /// Issuing this ticket failed and was skipped; the connection stays open.
+    Failed(E),
 }
 
 /// A required extension a ClientHello lacks (RFC 9846 §9.2, RFC 9001
@@ -582,11 +646,11 @@ pub enum RequiredExtension {
 
 /// How a server's handshake fails with an alert.
 ///
-/// `L`, `S`, `G` and `K` are the failures of opening the layers, selecting
-/// the target, signing and sealing a ticket.
+/// `L`, `S` and `G` are the failures of opening the layers, selecting the
+/// target and signing.
 #[derive(Debug, Snafu)]
 #[snafu(module(server_alert_error), visibility(pub(crate)))]
-pub enum ServerAlertError<L, S, G, K> {
+pub enum ServerAlertError<L, S, G> {
     /// A handshake message could not be collected.
     #[snafu(display("handshake message read failed"))]
     Message {
@@ -708,12 +772,6 @@ pub enum ServerAlertError<L, S, G, K> {
         /// The failure.
         source: FinishedError,
     },
-    /// A ticket could not be sealed.
-    #[snafu(display("ticket sealing failed"))]
-    Ticket {
-        /// The failure.
-        source: K,
-    },
     /// The output stopped accepting bytes.
     #[snafu(display("CRYPTO output stopped"))]
     OutputStopped {
@@ -722,7 +780,7 @@ pub enum ServerAlertError<L, S, G, K> {
     },
 }
 
-impl<L: CallsForAlert, S: CallsForAlert, G, K> CallsForAlert for ServerAlertError<L, S, G, K> {
+impl<L: CallsForAlert, S: CallsForAlert, G> CallsForAlert for ServerAlertError<L, S, G> {
     /// The alert the failure calls for: protocol_version without TLS 1.3
     /// (RFC 9846 §4.3.1), missing_extension for a required extension
     /// (§9.2), illegal_parameter for a second ClientHello that does not
@@ -756,13 +814,12 @@ impl<L: CallsForAlert, S: CallsForAlert, G, K> CallsForAlert for ServerAlertErro
             | Self::Certificate { .. }
             | Self::Signing { .. }
             | Self::SignatureLength { .. }
-            | Self::Ticket { .. }
             | Self::OutputStopped { .. } => AlertDescription::INTERNAL_ERROR,
         }
     }
 }
 
-impl<L, S, G, K> From<ReadFirstClientHelloError> for ServerAlertError<L, S, G, K> {
+impl<L, S, G> From<ReadFirstClientHelloError> for ServerAlertError<L, S, G> {
     fn from(error: ReadFirstClientHelloError) -> Self {
         match error {
             ReadFirstClientHelloError::Message { source } => Self::Message { source },
@@ -771,13 +828,12 @@ impl<L, S, G, K> From<ReadFirstClientHelloError> for ServerAlertError<L, S, G, K
     }
 }
 
-/// The alert failures of [`ServerHandshake`] with the capabilities `L`,
-/// `S`, `P` and `K`.
-type AlertOf<L, S, P, K> = ServerAlertError<
+/// The alert failures of [`ServerHandshake`] with the capabilities `L`, `S`
+/// and `P`.
+type AlertOf<L, S, P> = ServerAlertError<
     <L as HelloLayers>::Error,
     <S as TargetSelection>::Error,
     <<P as CertificateSelection<<S as TargetSelection>::Target>>::Key as SigningKey>::Error,
-    <<<K as TicketPolicy<<S as TargetSelection>::Target>>::Issuing as Issuing>::Slot as TicketSlot>::Error,
 >;
 
 /// How a step fails with the alert failure `F` on the family `W` of the
@@ -789,12 +845,12 @@ fn alert<F, E>(source: F) -> HandshakeError<F, E> {
 }
 
 /// Collects one handshake message of a type in `expected` from `host`.
-async fn read_message<T, W, L, S, G, K>(
+async fn read_message<T, W, L, S, G>(
     host: &mut impl ReceiverAccess<Family = W>,
     limits: MessageLimits,
     hash: Option<HashAlgorithm>,
     expected: &[ReceivedMessageType],
-) -> Result<HandshakeMessage, Failed<ServerAlertError<L, S, G, K>, W, T>>
+) -> Result<HandshakeMessage, Failed<ServerAlertError<L, S, G>, W, T>>
 where
     W: ServerHandshakeCapability<T>,
 {
@@ -809,10 +865,10 @@ where
 }
 
 /// Writes the bytes of one message to `host`.
-async fn write_message<T, W, L, S, G, K>(
+async fn write_message<T, W, L, S, G>(
     host: &mut impl ReceiverAccess<Family = W>,
     message: &[u8],
-) -> Result<(), Failed<ServerAlertError<L, S, G, K>, W, T>>
+) -> Result<(), Failed<ServerAlertError<L, S, G>, W, T>>
 where
     W: ServerHandshakeCapability<T>,
 {
@@ -839,14 +895,6 @@ where
         .map_err(|error| HandshakeError::Transport {
             source: W::convert_level_error(error),
         })
-}
-
-/// Reads the ClientHello of a whole message.
-fn read_hello<L, S, G, K>(
-    message: &HandshakeMessage,
-) -> Result<ClientHello<Bytes>, ServerAlertError<L, S, G, K>> {
-    read_client_hello(&mut message.encoded().clone())
-        .map_err(|source| ServerAlertError::ClientHello { source })
 }
 
 /// Checks that a ClientHello does not ask for the middlebox compatibility
@@ -883,7 +931,7 @@ fn psk_modes(hello: &ClientHello<Bytes>) -> Option<&[PskKeyExchangeMode]> {
 
 /// Checks what every ClientHello the server continues with must have:
 /// TLS 1.3, (EC)DHE groups and shares, and transport parameters.
-fn check_hello<L, S, G, K>(hello: &ClientHello<Bytes>) -> Result<(), ServerAlertError<L, S, G, K>> {
+fn check_hello<L, S, G>(hello: &ClientHello<Bytes>) -> Result<(), ServerAlertError<L, S, G>> {
     let tls13 = hello.extensions().iter().any(|extension| {
         matches!(extension, ClientHelloExtension::SupportedVersions(versions)
             if versions.as_slice().contains(&ProtocolVersion::TLS_1_3))
@@ -917,8 +965,9 @@ fn copy_psk(psk: &ResumptionPsk) -> ResumptionPsk {
 enum Early<C: TlsCrypto> {
     /// Without a PSK.
     Plain(EarlySecret<Server, C>),
-    /// With the PSK of the identity at the index.
-    Psk(PskEarlySecret<Server, C>, PskIndex),
+    /// With the PSK of the identity at the index, and the length of the
+    /// ClientHello prefix covered by its binder.
+    Psk(PskEarlySecret<Server, C>, PskIndex, usize),
 }
 
 /// Whether the client's age of its ticket is within `tolerance` of the
@@ -988,45 +1037,55 @@ impl<B, N, K, L, S, P, Q, Z, G> ServerHandshake<B, N, K, L, S, P, Q, Z, G> {
 ///
 /// `A` is the accepted ClientHello, `T` the type of the selected target and
 /// `G` the key log.
-pub struct ServerHelloWrittenState<B: TlsCrypto, K, P, Q, A, T, G> {
+pub struct ServerHelloWrittenState<B: TlsCrypto, K, P, Q, Z, A, T, G> {
     backend: B,
     tickets: K,
     identity: P,
     peer: Q,
+    clock: Z,
     key_log: G,
     limits: MessageLimits,
+    max_resumption_lifetime: Option<Duration>,
     accepted: A,
     selected: SelectedTarget<T>,
     suite: SupportedSuite<B>,
     negotiated: Negotiated,
     early_data: bool,
     resumed: bool,
+    resumed_authenticated_at: Option<UtcDateTime>,
     psk_dhe: bool,
     handshake: HandshakeSecret<Server, B>,
 }
 
 /// The state of a server's handshake after its Finished is written: what
 /// verifying the client's Finished and issuing tickets need.
-pub struct ServerFinishedWrittenState<B: TlsCrypto, K, T> {
+pub struct ServerFinishedWrittenState<B: TlsCrypto, K, Z, T> {
     backend: B,
     tickets: K,
+    clock: Z,
     limits: MessageLimits,
+    max_resumption_lifetime: Option<Duration>,
     selected: SelectedTarget<T>,
     suite: SupportedSuite<B>,
     local: OpaqueData<Bytes>,
     resumed: bool,
+    resumed_authenticated_at: Option<UtcDateTime>,
     psk_dhe: bool,
     main: MainSecret<Server, B>,
 }
 
 /// The state of a server's handshake once it is complete: what issuing
 /// tickets needs.
-pub struct ServerHandshakeCompletedState<B: TlsCrypto, K, T> {
+pub struct ServerHandshakeCompletedState<B: TlsCrypto, I, Z> {
     backend: B,
-    tickets: K,
-    /// What the tickets resume, `None` when the client cannot resume with
-    /// them.
-    session: Option<Resumable<T>>,
+    clock: Z,
+    max_resumption_lifetime: Option<Duration>,
+    authenticated_at: UtcDateTime,
+    moved_to_one_rtt: bool,
+    /// The ticket issuing stream, `None` when the client cannot resume with
+    /// tickets.
+    issuing: Option<I>,
+    count: u64,
     resumption: ResumptionSecret<Server, B>,
 }
 
@@ -1047,10 +1106,12 @@ where
 {
     type Crypto = B;
     type Target = S::Target;
-    type AlertError = AlertOf<L, S, P, K>;
-    type ServerHelloWrittenState = ServerHelloWrittenState<B, K, P, Q, L::Accepted, S::Target, G>;
-    type ServerFinishedWrittenState = ServerFinishedWrittenState<B, K, S::Target>;
-    type ServerHandshakeCompletedState = ServerHandshakeCompletedState<B, K, S::Target>;
+    type AlertError = AlertOf<L, S, P>;
+    type TicketIssueError = TicketIssueError<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>;
+    type ServerHelloWrittenState =
+        ServerHelloWrittenState<B, K, P, Q, Z, AcceptedHello<L::State>, S::Target, G>;
+    type ServerFinishedWrittenState = ServerFinishedWrittenState<B, K, Z, S::Target>;
+    type ServerHandshakeCompletedState = ServerHandshakeCompletedState<B, K::Issuing, Z>;
 
     async fn write_server_hello<W: ServerHandshakeCapability<S::Target>>(
         self,
@@ -1073,12 +1134,9 @@ where
         let limits = settings.limits;
 
         // The layers of the first ClientHello, the target and the parameters.
-        let FirstClientHello {
-            encoded,
-            client_hello,
-        } = first;
+        let hello = AcceptedHello::from_first(first, ());
         let accepted = layers
-            .open(encoded, client_hello, None)
+            .open(hello, None)
             .await
             .map_err(|source| alert(ServerAlertError::Layers { source }))?;
         check_hello(accepted.client_hello()).map_err(alert)?;
@@ -1124,21 +1182,22 @@ where
             let encoded = encode(retry.encoded_len(), |sink| {
                 write_hello_retry_request(sink, &retry)
             });
-            write_message::<S::Target, W, _, _, _, _>(host, &encoded).await?;
+            write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
             let transcript = Transcript::<Server, B>::new(&backend, suite.hash())
                 .add(accepted.encoded().encoded())
                 .retry(&encoded);
-            let second = read_message::<S::Target, W, _, _, _, _>(
+            let second = read_message::<S::Target, W, _, _, _>(
                 host,
                 limits,
                 None,
                 &[ReceivedMessageType::ClientHello],
             )
             .await?;
-            let hello = read_hello(&second).map_err(alert)?;
-            check_session_id(&hello)?;
+            let hello = AcceptedHello::decode(second, ())
+                .map_err(|source| alert(ServerAlertError::ClientHello { source }))?;
+            check_session_id(hello.client_hello())?;
             let accepted = layers
-                .open(second, hello, Some(&accepted))
+                .open(hello, Some(&accepted))
                 .await
                 .map_err(|source| alert(ServerAlertError::Layers { source }))?;
             let hello = accepted.client_hello();
@@ -1188,7 +1247,13 @@ where
                         return Err(alert(ServerAlertError::TicketIndex { index }));
                     }
                     let state = opened.state();
-                    let fits = state.resumable.suite.hash() == Some(suite.hash().algorithm())
+                    let within_max_resumption =
+                        settings.max_resumption_lifetime.is_none_or(|limit| {
+                            elapsed(state.resumable.authenticated_at, clock.now())
+                                .is_none_or(|age| age < limit)
+                        });
+                    let fits = within_max_resumption
+                        && state.resumable.suite.hash() == Some(suite.hash().algorithm())
                         && state.resumable.target == selected.target;
                     fits.then_some((index, opened))
                 }
@@ -1196,10 +1261,17 @@ where
             },
             None => None,
         };
+        let resumed_authenticated_at = opened
+            .as_ref()
+            .map(|(_, opened)| opened.state().resumable.authenticated_at);
         let early = match &opened {
             Some((index, opened)) => {
-                // invariant: a ClientHello with `pre_shared_key` has binders.
-                let covered = encoded.len() - hello.binders_len().expect("binders");
+                // invariant: `AcceptedHello` decoded `hello` from `encoded`, and
+                // a ClientHello with `pre_shared_key` has binders within `encoded`.
+                let covered = encoded
+                    .len()
+                    .checked_sub(hello.binders_len().expect("binders"))
+                    .expect("binders within ClientHello");
                 let early = transcript
                     .add(&encoded[..covered])
                     .early_secret_with_psk(copy_psk(opened.psk()));
@@ -1209,7 +1281,7 @@ where
                 early
                     .verify_binder(binder.binder().as_ref())
                     .map_err(|source| alert(ServerAlertError::Binder { source }))?;
-                Early::Psk(early.add(&encoded[covered..]), *index)
+                Early::Psk(early.add(&encoded[covered..]), *index, covered)
             }
             None => Early::Plain(transcript.add(&encoded).early_secret()),
         };
@@ -1223,7 +1295,7 @@ where
             )
             .map_err(|error| HandshakeError::Transport { source: error })?;
         let zero_rtt = match (opened, &early) {
-            (Some((index, opened)), Early::Psk(early, _)) => {
+            (Some((index, opened)), Early::Psk(early, _, covered)) => {
                 let state = opened.state();
                 let offered_age = offered.expect("an offer").identities()[usize::from(index.get())]
                     .obfuscated_ticket_age();
@@ -1243,11 +1315,13 @@ where
                         settings.ticket_age_tolerance,
                     );
                 if handshake_allows && negotiated.early_data {
-                    let mut digest = Hash::start(&backend, suite.hash());
-                    digest.update(&encoded);
-                    let key = ClientHelloKey::new(digest.finish());
+                    let covered = *covered;
                     opened
-                        .admit_early_data(&key)
+                        .admit_early_data(|| {
+                            let mut digest = Hash::start(&backend, suite.hash());
+                            digest.update(&encoded[..covered]);
+                            ClientHelloKey::new(digest.finish())
+                        })
                         .await
                         .then(|| early.early_receive())
                 } else {
@@ -1276,7 +1350,7 @@ where
             ),
         ];
         let resumed = matches!(early, Early::Psk(..));
-        if let Early::Psk(_, index) = &early {
+        if let Early::Psk(_, index, _) = &early {
             extensions.push(ServerHelloExtension::PreSharedKey(*index));
         }
         let server_hello = ServerHello::new(
@@ -1292,10 +1366,10 @@ where
         let encoded_hello = encode(server_hello.encoded_len(), |sink| {
             write_server_hello(sink, &server_hello)
         });
-        write_message::<S::Target, W, _, _, _, _>(host, &encoded_hello).await?;
+        write_message::<S::Target, W, _, _, _>(host, &encoded_hello).await?;
         let (handshake, secrets) = match early {
             Early::Plain(early) => early.server_hello(shared, &encoded_hello),
-            Early::Psk(early, _) => early.server_hello(shared, &encoded_hello),
+            Early::Psk(early, _, _) => early.server_hello(shared, &encoded_hello),
         };
         let client_random = accepted.client_hello().random();
         if let Some(early) = &zero_rtt {
@@ -1326,14 +1400,17 @@ where
             tickets,
             identity,
             peer,
+            clock,
             key_log,
             limits,
+            max_resumption_lifetime: settings.max_resumption_lifetime,
             accepted,
             selected,
             suite,
             negotiated,
             early_data,
             resumed,
+            resumed_authenticated_at,
             psk_dhe,
             handshake,
         };
@@ -1350,14 +1427,17 @@ where
             tickets,
             identity,
             peer,
+            clock,
             key_log,
             limits,
+            max_resumption_lifetime,
             accepted,
             selected,
             suite,
             negotiated,
             early_data,
             resumed,
+            resumed_authenticated_at,
             psk_dhe,
             handshake,
         } = state;
@@ -1381,7 +1461,7 @@ where
         let encoded = encode(encrypted.encoded_len(), |sink| {
             write_encrypted_extensions(sink, &encrypted)
         });
-        write_message::<S::Target, W, _, _, _, _>(host, &encoded).await?;
+        write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
         let mut handshake = handshake.add(&encoded);
 
         // Certificate and CertificateVerify, unless the PSK authenticates.
@@ -1409,7 +1489,7 @@ where
             let encoded = encode(certificate.encoded_len(), |sink| {
                 write_certificate(sink, &certificate)
             });
-            write_message::<S::Target, W, _, _, _, _>(host, &encoded).await?;
+            write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
             handshake = handshake.add(&encoded);
             let content = handshake.certificate_verify_content();
             let signature = presented
@@ -1424,7 +1504,7 @@ where
             let encoded = encode(verify.encoded_len(), |sink| {
                 write_certificate_verify(sink, &verify)
             });
-            write_message::<S::Target, W, _, _, _, _>(host, &encoded).await?;
+            write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
             handshake = handshake.add(&encoded);
         }
 
@@ -1446,15 +1526,18 @@ where
             client_random,
             main.exporter_secret(),
         );
-        write_message::<S::Target, W, _, _, _, _>(host, finished.encoded()).await?;
+        write_message::<S::Target, W, _, _, _>(host, finished.encoded()).await?;
         let state = ServerFinishedWrittenState {
             backend,
             tickets,
+            clock,
             limits,
+            max_resumption_lifetime,
             selected,
             suite,
             local: negotiated.local,
             resumed,
+            resumed_authenticated_at,
             psk_dhe,
             main,
         };
@@ -1474,15 +1557,18 @@ where
         let ServerFinishedWrittenState {
             backend,
             tickets,
+            clock,
             limits,
+            max_resumption_lifetime,
             selected,
             suite,
             local,
             resumed,
+            resumed_authenticated_at,
             psk_dhe,
             main,
         } = state;
-        let received = read_message::<S::Target, W, _, _, _, _>(
+        let received = read_message::<S::Target, W, _, _, _>(
             host,
             limits,
             Some(suite.hash().algorithm()),
@@ -1492,12 +1578,15 @@ where
         let (resumption, completed) = main
             .client_finished(&received)
             .map_err(|source| alert(ServerAlertError::Finished { source }))?;
+        let authenticated_at = resumed_authenticated_at.unwrap_or_else(|| clock.now());
         let session = psk_dhe.then(|| Resumable {
             suite: suite.suite(),
             application_protocol: selected.application_protocol.clone(),
             target: selected.target.clone(),
             transport_parameters: local.data().clone(),
+            authenticated_at,
         });
+        let issuing = session.as_ref().map(|session| tickets.issuing(session));
         let completed = ServerHandshakeCompleted {
             one_rtt_receive: completed.one_rtt_receive,
             exporter: completed.exporter,
@@ -1506,62 +1595,103 @@ where
         };
         let state = ServerHandshakeCompletedState {
             backend,
-            tickets,
-            session,
+            clock,
+            max_resumption_lifetime,
+            authenticated_at,
+            moved_to_one_rtt: false,
+            issuing,
+            count: 0,
             resumption,
         };
         Ok((completed, state))
     }
 
-    async fn write_tickets<W: ServerHandshakeCapability<S::Target>>(
-        state: Self::ServerHandshakeCompletedState,
+    async fn write_next_ticket<W: ServerHandshakeCapability<S::Target>>(
+        mut state: Self::ServerHandshakeCompletedState,
         host: &mut impl LentAccess<Family = W>,
-    ) -> Result<(), StepError<Self, W>> {
-        let ServerHandshakeCompletedState {
-            backend,
-            tickets,
-            session,
-            resumption,
-        } = state;
-        move_to::<S::Target, W, _>(host, CryptoLevel::OneRtt)?;
-        // The tickets, none when the client cannot resume with them.
-        let Some(session) = session else {
-            return Ok(());
-        };
-        let mut issuing = tickets.issuing(&session);
-        let mut count: u64 = 0;
-        while let Some(slot) = issuing.next().await {
-            // invariant: eight bytes are within the 255 of a nonce.
-            let nonce = TicketNonce::new(Bytes::copy_from_slice(&count.to_be_bytes()))
-                .expect("an eight-byte nonce");
-            count += 1;
-            let ticket_age_add = u32::from_be_bytes(
-                Random::random(&backend)
-                    .map_err(|source| alert(ServerAlertError::Random { source }))?,
-            );
-            let ticket = slot
-                .seal(resumption.ticket_psk(&nonce), &nonce, ticket_age_add)
-                .await
-                .map_err(|source| alert(ServerAlertError::Ticket { source }))?;
-            let mut extensions = Vec::new();
-            if ticket.early_data() {
-                extensions.push(NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC));
-            }
-            let message = NewSessionTicket::new(
-                ticket.lifetime(),
-                ticket_age_add,
-                nonce,
-                ticket.ticket().clone(),
-                extensions,
-            )
-            // invariant: `Ticket` holds 1 to 65535 bytes, and one extension fits
-            // the block.
-            .expect("a NewSessionTicket of a ticket");
-            let encoded = encode(message.encoded_len(), |sink| {
-                write_new_session_ticket(sink, &message)
-            });
-            write_message::<S::Target, W, _, _, _, _>(host, &encoded).await?;
+    ) -> Result<
+        Option<(
+            TicketWriteOutcome<Self::TicketIssueError>,
+            Self::ServerHandshakeCompletedState,
+        )>,
+        StepError<Self, W>,
+    > {
+        if !state.moved_to_one_rtt {
+            move_to::<S::Target, W, _>(host, CryptoLevel::OneRtt)?;
+            state.moved_to_one_rtt = true;
         }
-        Ok(())
+        let Some(issuing) = state.issuing.as_mut() else {
+            return Ok(None);
+        };
+        if remaining_resumption_seconds(
+            state.authenticated_at,
+            state.clock.now(),
+            state.max_resumption_lifetime,
+        )
+        .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(slot) = issuing.next().await else {
+            return Ok(None);
+        };
+        // invariant: eight bytes are within the 255 of a nonce.
+        let nonce = TicketNonce::new(Bytes::copy_from_slice(&state.count.to_be_bytes()))
+            .expect("an eight-byte nonce");
+        state.count += 1;
+        let ticket_age_add = match Random::random(&state.backend) {
+            Ok(bytes) => u32::from_be_bytes(bytes),
+            Err(source) => {
+                return Ok(Some((
+                    TicketWriteOutcome::Failed(TicketIssueError::Random { source }),
+                    state,
+                )));
+            }
+        };
+        let ticket = match slot
+            .seal(state.resumption.ticket_psk(&nonce), &nonce, ticket_age_add)
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(source) => {
+                return Ok(Some((
+                    TicketWriteOutcome::Failed(TicketIssueError::Seal { source }),
+                    state,
+                )));
+            }
+        };
+        let Some(remaining_secs) = remaining_resumption_seconds(
+            state.authenticated_at,
+            state.clock.now(),
+            state.max_resumption_lifetime,
+        ) else {
+            return Ok(None);
+        };
+        let lifetime = if ticket.lifetime().seconds() > remaining_secs {
+            // invariant: `remaining_secs <= TicketLifetime::MAX.seconds()`.
+            TicketLifetime::new(remaining_secs)
+                .expect("remaining seconds within TicketLifetime::MAX")
+        } else {
+            ticket.lifetime()
+        };
+        let mut extensions = Vec::new();
+        if ticket.early_data() {
+            extensions.push(NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC));
+        }
+        let message = NewSessionTicket::new(
+            lifetime,
+            ticket_age_add,
+            nonce,
+            ticket.ticket().clone(),
+            extensions,
+        )
+        // invariant: `Ticket` holds 1 to 65535 bytes, and one extension fits
+        // the block.
+        .expect("a NewSessionTicket of a ticket");
+        let encoded = encode(message.encoded_len(), |sink| {
+            write_new_session_ticket(sink, &message)
+        });
+        write_message::<S::Target, W, _, _, _>(host, &encoded).await?;
+        Ok(Some((TicketWriteOutcome::Issued, state)))
     }
 }

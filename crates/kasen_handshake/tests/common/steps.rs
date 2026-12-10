@@ -66,9 +66,12 @@ where
     yield ServerEvent::ServerHelloWritten(written);
     let (send, state) = E::write_server_finished(state, host).await?;
     yield ServerEvent::ServerFinishedWritten(send);
-    let (completed, state) = E::read_client_finished(state, host).await?;
+    let (completed, mut state) = E::read_client_finished(state, host).await?;
     yield ServerEvent::Completed(completed);
-    E::write_tickets(state, host).await
+    while let Some((_, next)) = E::write_next_ticket(state, host).await? {
+        state = next;
+    }
+    Ok(())
 }
 
 /// Runs the steps of the server's handshake `tls` from `first`, a first
@@ -87,9 +90,12 @@ where
     yield ServerEvent::ServerHelloWritten(written);
     let (send, state) = E::write_server_finished(state, host).await?;
     yield ServerEvent::ServerFinishedWritten(send);
-    let (completed, state) = E::read_client_finished(state, host).await?;
+    let (completed, mut state) = E::read_client_finished(state, host).await?;
     yield ServerEvent::Completed(completed);
-    E::write_tickets(state, host).await
+    while let Some((_, next)) = E::write_next_ticket(state, host).await? {
+        state = next;
+    }
+    Ok(())
 }
 
 /// Runs the steps of the client's handshake `tls`; it ends only when it

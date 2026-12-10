@@ -14,6 +14,7 @@ use super::{
     der::{self, MalformedDerError, Reader},
     public_key::{InvalidPublicKeyError, PublicKeyAlgorithm, SubjectPublicKey},
 };
+use crate::alert::{AlertDescription, CallsForAlert};
 use crate::clock::elapsed;
 use crate::extension::signed_certificate_timestamp::codec::{
     ReadSignedCertificateTimestampListError, read_signed_certificate_timestamp_list,
@@ -412,6 +413,22 @@ pub enum TransparencyError {
     /// The SCTs that count all come from retired logs.
     #[snafu(display("no valid SCT from a log that is not retired"))]
     NoCurrentLog,
+}
+
+impl CallsForAlert for TransparencyError {
+    /// The alert the failure calls for: `internal_error` for local policy
+    /// state or backend deficiencies (`StaleLogList`, `Sha256Unsupported`),
+    /// and `bad_certificate` for peer certificate or SCT failures.
+    fn alert(&self) -> AlertDescription {
+        match self {
+            Self::StaleLogList { .. } | Self::Sha256Unsupported => AlertDescription::INTERNAL_ERROR,
+            Self::MalformedCertificate { .. }
+            | Self::MalformedTimestampList { .. }
+            | Self::NotEnoughTimestamps { .. }
+            | Self::TooFewOperators
+            | Self::NoCurrentLog => AlertDescription::BAD_CERTIFICATE,
+        }
+    }
 }
 
 /// What the policy reads of a certificate.

@@ -54,9 +54,7 @@ use kasen_handshake::{
             WriteServerHelloStep,
         },
         identity::CertifiedKey,
-        layers::{
-            AcceptedHello as _, HelloLayers, PassThroughHello, PassThroughLayers, PreopenedLayers,
-        },
+        layers::{AcceptedHello, HelloLayers, PassThroughLayers, PreopenedLayers},
         peer::NoCertificateRequest,
         targets::{PreselectedTarget, SniTargets, TargetSelection as _},
         ticket::ZeroRttOnceTicketTable,
@@ -744,21 +742,20 @@ use kasen_handshake::verify::CertificateVerifier as _;
 struct RecordingLayers(Arc<Mutex<Vec<Option<Vec<u8>>>>>);
 
 impl HelloLayers for RecordingLayers {
-    type Accepted = PassThroughHello;
+    type State = ();
     type Error = !;
-    type Opening<'a> = core::future::Ready<Result<PassThroughHello, !>>;
+    type Opening<'a> = core::future::Ready<Result<AcceptedHello, !>>;
 
     fn open<'a>(
         &'a self,
-        encoded: HandshakeMessage,
-        hello: ClientHello<Bytes>,
-        first: Option<&'a PassThroughHello>,
+        hello: AcceptedHello,
+        first: Option<&'a AcceptedHello>,
     ) -> Self::Opening<'a> {
         self.0
             .lock()
             .unwrap()
             .push(first.map(|first| first.encoded().encoded().to_vec()));
-        PassThroughLayers.open(encoded, hello, None)
+        PassThroughLayers.open(hello, None)
     }
 }
 
@@ -788,8 +785,8 @@ fn a_deciding_server_hands_its_openings_to_the_engine_across_a_retry() {
     let Poll::Ready(ControlFlow::Break(Ok(first))) = poll_server!(read, &mut wire) else {
         panic!("the ClientHello is not read")
     };
-    let (encoded, hello) = first.clone().into_parts();
-    let Ok(opened) = ready(PassThroughLayers.open(encoded, hello, None));
+    let Ok(opened) =
+        ready(PassThroughLayers.open(AcceptedHello::from_first(first.clone(), ()), None));
     let selected = ready(sni_targets(&endpoints).select(opened.client_hello())).unwrap();
 
     let firsts = Arc::new(Mutex::new(Vec::new()));
@@ -1471,18 +1468,26 @@ fn a_client_that_does_not_name_psk_dhe_ke_gets_no_tickets() {
 }
 
 // After the macros above, which the modules use.
+#[path = "handshake_engines/admit_key.rs"]
+mod admit_key;
 #[path = "handshake_engines/certificate_context.rs"]
 mod certificate_context;
 #[path = "handshake_engines/early_data_parameters.rs"]
 mod early_data_parameters;
+#[path = "handshake_engines/layers_state.rs"]
+mod layers_state;
 #[path = "handshake_engines/post_handshake.rs"]
 mod post_handshake;
 #[path = "handshake_engines/protocol_offer.rs"]
 mod protocol_offer;
+#[path = "handshake_engines/resumption_lifetime.rs"]
+mod resumption_lifetime;
 #[path = "handshake_engines/retry_early_data.rs"]
 mod retry_early_data;
 #[path = "handshake_engines/retry_preference.rs"]
 mod retry_preference;
+#[path = "handshake_engines/ticket_full.rs"]
+mod ticket_full;
 #[path = "handshake_engines/ticket_isolation.rs"]
 mod ticket_isolation;
 #[path = "handshake_engines/unsolicited_extensions.rs"]

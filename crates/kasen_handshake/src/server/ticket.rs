@@ -60,6 +60,10 @@ pub struct Resumable<T> {
     pub target: T,
     /// The server's own transport parameters, as it sent them.
     pub transport_parameters: Bytes,
+    /// When the client originally authenticated with a certificate (not via
+    /// PSK resumption). Resumed connections inherit this timestamp so
+    /// continuous resumption cannot extend authentication indefinitely.
+    pub authenticated_at: UtcDateTime,
 }
 
 /// A ticket to send in a NewSessionTicket.
@@ -125,7 +129,8 @@ pub struct TicketState<T> {
 }
 
 /// What identifies a ClientHello for anti-replay: a hash the handshake
-/// computes over it.
+/// computes on demand over its authenticated prefix (excluding the PSK
+/// binders, RFC 8446 §8.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClientHelloKey(Digest);
 
@@ -212,9 +217,51 @@ pub trait Opened<T> {
     fn state(&self) -> &TicketState<T>;
 
     /// Whether the policy lets 0-RTT in with this ticket for the
-    /// ClientHello `hello`. A `true` from the same server instance comes at
-    /// most once for one 0-RTT handshake (RFC 9846 §8).
-    fn admit_early_data(self, hello: &ClientHelloKey) -> Self::Admitting;
+    /// ClientHello keyed by `hello`. A `true` from the same server instance
+    /// comes at most once for one 0-RTT handshake (RFC 9846 §8).
+    ///
+    /// `hello` computes the [`ClientHelloKey`] on demand over the
+    /// authenticated portion of the ClientHello (excluding the PSK
+    /// binders, RFC 8446 §8.2), so policies that do not key on it avoid
+    /// hashing.
+    fn admit_early_data(self, hello: impl FnOnce() -> ClientHelloKey) -> Self::Admitting;
+}
+
+/// What [`ZeroRttOnceTicketTable`] does when sealing a ticket finds the
+/// table full after sweeping expired entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableFullPolicy {
+    /// Skip storing the new ticket and return [`SealTicketError::TableFull`].
+    #[default]
+    Skip,
+    /// Evict the oldest inserted entry (by insertion order) to make room
+    /// for the new ticket; if `capacity` is 0, still returns
+    /// [`SealTicketError::TableFull`].
+    EvictOldest,
+}
+
+/// Computes the whole seconds remaining until `authenticated_at +
+/// max_resumption_lifetime` at `now`, returning `None` if less than 1 second
+/// remains (or [`TicketLifetime::MAX`] when unlimited).
+pub(crate) fn remaining_resumption_seconds(
+    authenticated_at: UtcDateTime,
+    now: UtcDateTime,
+    max_resumption_lifetime: Option<Duration>,
+) -> Option<u32> {
+    let Some(limit) = max_resumption_lifetime else {
+        return Some(TicketLifetime::MAX.seconds());
+    };
+    let age = elapsed(authenticated_at, now).unwrap_or_default();
+    let remaining = limit.checked_sub(age)?;
+    let secs = remaining.as_secs();
+    if secs == 0 {
+        return None;
+    }
+    Some(
+        u32::try_from(secs)
+            .unwrap_or(TicketLifetime::MAX.seconds())
+            .min(TicketLifetime::MAX.seconds()),
+    )
 }
 
 /// The length of the tickets of a [`ZeroRttOnceTicketTable`].
@@ -223,25 +270,41 @@ const TICKET_LEN: usize = 16;
 /// Tickets kept in memory, each a random key of its entry, and spent when
 /// they admit 0-RTT.
 ///
-/// Each connection gets a fixed number of tickets with a fixed lifetime.
-/// Opening finds the first offered identity that names an entry that has
-/// not expired; it does not spend the ticket, so a ticket resumes without
-/// 0-RTT until it expires. Admitting 0-RTT removes the entry, so that a
-/// ticket admits 0-RTT once at most; it admits only when the ticket allows
-/// 0-RTT. Clones share the table, which holds at most a fixed number of
-/// entries: past it, sealing fails once the expired ones are gone.
+/// Each connection gets a fixed number of tickets with a fixed lifetime,
+/// capped by the remaining `max_resumption_lifetime` since the session's
+/// original full authentication (7 days by default). Opening finds the first
+/// offered identity that names an entry that has not expired; it does not
+/// spend the ticket, so a ticket resumes without 0-RTT until it expires.
+/// Admitting 0-RTT removes the entry, so that a ticket admits 0-RTT once at
+/// most; it admits only when the ticket allows 0-RTT. Clones share the
+/// table, which holds at most a fixed number of entries: past it, after
+/// sweeping expired ones, behavior is governed by [`TableFullPolicy`]
+/// (skipping and returning [`SealTicketError::TableFull`] by default).
 ///
 /// `R` generates the tickets and `K` tells the time. The table is shared
 /// state of the family `Y`, its tickets hashed by `S`.
 pub struct ZeroRttOnceTicketTable<T, R, K, Y: Synchronization, S> {
-    entries: Y::SharedState<Entries<T, S>>,
+    entries: Y::SharedState<TableEntries<T, S>>,
     random: R,
     clock: K,
     settings: TableSettings,
 }
 
-/// The entries of a [`ZeroRttOnceTicketTable`], by ticket.
-type Entries<T, S> = HashMap<[u8; TICKET_LEN], Entry<T>, S>;
+/// The entries of a [`ZeroRttOnceTicketTable`], by ticket, with an insertion
+/// sequence counter for oldest-entry eviction.
+struct TableEntries<T, S> {
+    map: HashMap<[u8; TICKET_LEN], Entry<T>, S>,
+    next_sequence: u64,
+}
+
+impl<T, S: BuildHasher + Default> Default for TableEntries<T, S> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::default(),
+            next_sequence: 0,
+        }
+    }
+}
 
 /// The fixed choices of a [`ZeroRttOnceTicketTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,9 +313,12 @@ struct TableSettings {
     lifetime: TicketLifetime,
     early_data: bool,
     capacity: usize,
+    full_policy: TableFullPolicy,
+    max_resumption_lifetime: Option<Duration>,
 }
 
 struct Entry<T> {
+    sequence: u64,
     psk: StoredPsk,
     state: TicketState<T>,
 }
@@ -276,9 +342,14 @@ impl StoredPsk {
 }
 
 impl<T> Entry<T> {
-    fn expired(&self, now: UtcDateTime) -> bool {
+    fn expired(&self, now: UtcDateTime, max_resumption_lifetime: Option<Duration>) -> bool {
         let lifetime = Duration::from_secs(u64::from(self.state.lifetime.seconds()));
-        elapsed(self.state.issued_at, now).is_some_and(|age| age >= lifetime)
+        if elapsed(self.state.issued_at, now).is_some_and(|age| age >= lifetime) {
+            return true;
+        }
+        max_resumption_lifetime.is_some_and(|limit| {
+            elapsed(self.state.resumable.authenticated_at, now).is_some_and(|age| age >= limit)
+        })
     }
 }
 
@@ -286,6 +357,10 @@ impl<T, R, K, Y: Synchronization, S: BuildHasher + Default> ZeroRttOnceTicketTab
     /// A table that issues `tickets_per_connection` tickets valid for
     /// `lifetime`, which allow 0-RTT when `early_data`, and holds at most
     /// `capacity` of them.
+    ///
+    /// Defaults to [`TableFullPolicy::Skip`] when full and
+    /// `Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME)` (7 days) for the
+    /// absolute resumption window.
     pub fn new(
         random: R,
         clock: K,
@@ -295,7 +370,7 @@ impl<T, R, K, Y: Synchronization, S: BuildHasher + Default> ZeroRttOnceTicketTab
         capacity: usize,
     ) -> Self {
         Self {
-            entries: Y::share(HashMap::default()),
+            entries: Y::share(TableEntries::default()),
             random,
             clock,
             settings: TableSettings {
@@ -303,16 +378,40 @@ impl<T, R, K, Y: Synchronization, S: BuildHasher + Default> ZeroRttOnceTicketTab
                 lifetime,
                 early_data,
                 capacity,
+                full_policy: TableFullPolicy::Skip,
+                max_resumption_lifetime: Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME),
             },
         }
     }
 }
 
 impl<T, R, K, Y: Synchronization, S> ZeroRttOnceTicketTable<T, R, K, Y, S> {
+    /// The default maximum time over which resumed connections can continue
+    /// to issue new tickets without re-authenticating: 7 days.
+    pub const DEFAULT_MAX_RESUMPTION_LIFETIME: Duration = Duration::from_secs(7 * 86_400);
+
+    /// Sets what the table does when sealing finds it full after sweeping
+    /// expired entries.
+    pub fn with_full_policy(mut self, policy: TableFullPolicy) -> Self {
+        self.settings.full_policy = policy;
+        self
+    }
+
+    /// Sets the maximum time after full authentication during which resumed
+    /// connections may continue to issue tickets and resume, or `None` for
+    /// no limit.
+    pub fn with_max_resumption_lifetime(
+        mut self,
+        max_resumption_lifetime: Option<Duration>,
+    ) -> Self {
+        self.settings.max_resumption_lifetime = max_resumption_lifetime;
+        self
+    }
+
     /// The number of tickets the table holds, expired ones included until
     /// they are found or swept.
     pub fn len(&self) -> usize {
-        self.entries.with(|entries| entries.len())
+        self.entries.with(|entries| entries.map.len())
     }
 
     /// Whether the table holds no ticket.
@@ -360,6 +459,7 @@ where
         offered: &'a OfferedPsks<B>,
     ) -> Self::Opening<'a, B> {
         let now = self.clock.now();
+        let max_resumption_lifetime = self.settings.max_resumption_lifetime;
         let found = self.entries.with(|entries| {
             offered
                 .identities()
@@ -367,9 +467,9 @@ where
                 .enumerate()
                 .find_map(|(index, identity)| {
                     let key = <[u8; TICKET_LEN]>::try_from(identity.identity().as_ref()).ok()?;
-                    let entry = entries.get(&key)?;
-                    if entry.expired(now) {
-                        entries.remove(&key);
+                    let entry = entries.map.get(&key)?;
+                    if entry.expired(now, max_resumption_lifetime) {
+                        entries.map.remove(&key);
                         return None;
                     }
                     // invariant: `PreSharedKey` holds at most 65535 bytes of
@@ -413,6 +513,17 @@ where
         if self.remaining == 0 {
             return ready(None);
         }
+        let now = self.table.clock.now();
+        if remaining_resumption_seconds(
+            self.resumable.authenticated_at,
+            now,
+            self.table.settings.max_resumption_lifetime,
+        )
+        .is_none()
+        {
+            self.remaining = 0;
+            return ready(None);
+        }
         self.remaining -= 1;
         ready(Some(TableSlot {
             table: self.table.clone(),
@@ -452,23 +563,65 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
             .context(seal_ticket_error::RandomSnafu)?;
         let settings = self.table.settings;
         let now = self.table.clock.now();
+        let Some(remaining_secs) = remaining_resumption_seconds(
+            self.resumable.authenticated_at,
+            now,
+            settings.max_resumption_lifetime,
+        ) else {
+            // If the absolute resumption window elapsed between `next` and
+            // `seal`, issue a zero-lifetime ticket without storing it so the
+            // peer discards it.
+            return Ok(Ticket::new(
+                TicketLifetime::new(0).expect("0 fits TicketLifetime"),
+                Bytes::copy_from_slice(&key),
+                settings.early_data,
+            )
+            // invariant: the key is 16 bytes, within 1..=65535.
+            .expect("a 16-byte ticket"));
+        };
+        let lifetime = TicketLifetime::new(settings.lifetime.seconds().min(remaining_secs))
+            // invariant: `remaining_secs <= TicketLifetime::MAX.seconds()`.
+            .expect("clamped lifetime fits TicketLifetime");
         let state = TicketState {
             resumable: self.resumable,
             ticket_age_add,
             issued_at: now,
-            lifetime: settings.lifetime,
+            lifetime,
             early_data: settings.early_data,
         };
         self.table.entries.with(|entries| {
-            if entries.len() >= settings.capacity {
-                entries.retain(|_, entry| !entry.expired(now));
+            if entries.map.len() >= settings.capacity {
+                entries
+                    .map
+                    .retain(|_, entry| !entry.expired(now, settings.max_resumption_lifetime));
             }
-            if entries.len() >= settings.capacity {
-                return seal_ticket_error::TableFullSnafu.fail();
+            if entries.map.len() >= settings.capacity {
+                match settings.full_policy {
+                    TableFullPolicy::Skip => return seal_ticket_error::TableFullSnafu.fail(),
+                    TableFullPolicy::EvictOldest => {
+                        if settings.capacity == 0 {
+                            return seal_ticket_error::TableFullSnafu.fail();
+                        }
+                        while entries.map.len() >= settings.capacity {
+                            let Some(oldest_key) = entries
+                                .map
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.sequence)
+                                .map(|(existing, _)| *existing)
+                            else {
+                                return seal_ticket_error::TableFullSnafu.fail();
+                            };
+                            entries.map.remove(&oldest_key);
+                        }
+                    }
+                }
             }
-            entries.insert(
+            let sequence = entries.next_sequence;
+            entries.next_sequence += 1;
+            entries.map.insert(
                 key,
                 Entry {
+                    sequence,
                     psk: psk.into(),
                     state,
                 },
@@ -476,12 +629,10 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
             Ok(())
         })?;
         // invariant: the key is 16 bytes, within 1..=65535.
-        Ok(Ticket::new(
-            settings.lifetime,
-            Bytes::copy_from_slice(&key),
-            settings.early_data,
+        Ok(
+            Ticket::new(lifetime, Bytes::copy_from_slice(&key), settings.early_data)
+                .expect("a 16-byte ticket"),
         )
-        .expect("a 16-byte ticket"))
     }
 }
 
@@ -502,7 +653,7 @@ pub enum SealTicketError {
 
 /// A ticket of a [`ZeroRttOnceTicketTable`] that a ClientHello offered.
 pub struct TableOpened<T, Y: Synchronization, S> {
-    entries: Y::SharedState<Entries<T, S>>,
+    entries: Y::SharedState<TableEntries<T, S>>,
     key: [u8; TICKET_LEN],
     psk: ResumptionPsk,
     state: TicketState<T>,
@@ -519,10 +670,10 @@ impl<T, Y: Synchronization, S: BuildHasher> Opened<T> for TableOpened<T, Y, S> {
         &self.state
     }
 
-    fn admit_early_data(self, _hello: &ClientHelloKey) -> Ready<bool> {
+    fn admit_early_data(self, _hello: impl FnOnce() -> ClientHelloKey) -> Ready<bool> {
         let spent = self
             .entries
-            .with(|entries| entries.remove(&self.key).is_some());
+            .with(|entries| entries.map.remove(&self.key).is_some());
         ready(spent && self.state.early_data)
     }
 }
@@ -530,12 +681,12 @@ impl<T, Y: Synchronization, S: BuildHasher> Opened<T> for TableOpened<T, Y, S> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientHelloKey, Issuing, Opened, Resumable, SealTicketError, TicketPolicy, TicketSlot,
-        ZeroRttOnceTicketTable,
+        ClientHelloKey, Issuing, Opened, Resumable, SealTicketError, TableFullPolicy, TicketPolicy,
+        TicketSlot, ZeroRttOnceTicketTable,
     };
     use crate::{
         cipher_suite::CipherSuite,
-        clock::ManualClock,
+        clock::{Clock as _, ManualClock},
         extension::pre_shared_key::{OfferedPsks, PskBinderEntry, PskIdentity, PskIndex},
         message::new_session_ticket::{TicketLifetime, TicketNonce},
         schedule::ResumptionPsk,
@@ -576,12 +727,13 @@ mod tests {
         ))
     }
 
-    fn session() -> Resumable<&'static str> {
+    fn session(authenticated_at: UtcDateTime) -> Resumable<&'static str> {
         Resumable {
             suite: CipherSuite::TLS_AES_128_GCM_SHA256,
             application_protocol: None,
             target: "example.com",
             transport_parameters: Bytes::from_static(&[1, 2, 3]),
+            authenticated_at,
         }
     }
 
@@ -608,7 +760,7 @@ mod tests {
     }
 
     fn issue(table: &Table, byte: u8) -> Bytes {
-        let mut issuing = table.issuing(&session());
+        let mut issuing = table.issuing(&session(table.clock.now()));
         let slot = now(issuing.next()).unwrap();
         let nonce = TicketNonce::new([byte]).unwrap();
         now(slot.seal(psk(byte), &nonce, 0x0102_0304))
@@ -619,8 +771,9 @@ mod tests {
 
     #[test]
     fn each_connection_gets_the_configured_number_of_tickets() {
-        let table = table(&clock(), true, 16);
-        let mut issuing = table.issuing(&session());
+        let clk = clock();
+        let table = table(&clk, true, 16);
+        let mut issuing = table.issuing(&session(crate::clock::Clock::now(&clk)));
         let first = now(issuing.next()).unwrap();
         let second = now(issuing.next()).unwrap();
         assert!(now(issuing.next()).is_none());
@@ -643,7 +796,7 @@ mod tests {
         assert_eq!(index, PskIndex::new(1));
         assert_eq!(opened.psk().secret().as_bytes(), &[9; 32]);
         let state = opened.state();
-        assert_eq!(state.resumable, session());
+        assert_eq!(state.resumable, session(crate::clock::Clock::now(&clock)));
         assert_eq!(state.ticket_age_add, 0x0102_0304);
         assert_eq!(state.issued_at, crate::clock::Clock::now(&clock));
         assert!(now(table.open(&offered(&[b"unknown"]))).is_none());
@@ -655,8 +808,8 @@ mod tests {
         let ticket = issue(&table, 1);
         let (_, first) = now(table.open(&offered(&[&ticket]))).unwrap();
         let (_, second) = now(table.open(&offered(&[&ticket]))).unwrap();
-        assert!(now(first.admit_early_data(&hello())));
-        assert!(!now(second.admit_early_data(&hello())));
+        assert!(now(first.admit_early_data(hello)));
+        assert!(!now(second.admit_early_data(hello)));
         // Spent, the ticket no longer resumes.
         assert!(now(table.open(&offered(&[&ticket]))).is_none());
     }
@@ -674,7 +827,7 @@ mod tests {
         let table = table(&clock(), false, 16);
         let ticket = issue(&table, 1);
         let (_, opened) = now(table.open(&offered(&[&ticket]))).unwrap();
-        assert!(!now(opened.admit_early_data(&hello())));
+        assert!(!now(opened.admit_early_data(hello)));
     }
 
     #[test]
@@ -694,7 +847,10 @@ mod tests {
         let clock = clock();
         let table = table(&clock, true, 1);
         issue(&table, 1);
-        let slot = now(table.issuing(&session()).next()).unwrap();
+        let slot = now(table
+            .issuing(&session(crate::clock::Clock::now(&clock)))
+            .next())
+        .unwrap();
         let nonce = TicketNonce::new([0]).unwrap();
         assert!(matches!(
             now(slot.seal(psk(2), &nonce, 0)),
@@ -703,5 +859,82 @@ mod tests {
         clock.advance(Duration::from_secs(3600)).unwrap();
         issue(&table, 3);
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn table_opened_does_not_evaluate_hello_key_closure() {
+        let clock = clock();
+        let table = table(&clock, true, 16);
+        let ticket = issue(&table, 1);
+        let (_, opened) = now(table.open(&offered(&[&ticket]))).unwrap();
+        assert!(now(opened.admit_early_data(|| -> ClientHelloKey {
+            panic!("TableOpened must not compute ClientHelloKey");
+        })));
+    }
+
+    #[test]
+    fn max_resumption_lifetime_clamps_ticket_lifetime_and_stops_past_window() {
+        let clk = clock();
+        let start = crate::clock::Clock::now(&clk);
+        let policy = Table::new(
+            AwsLcBackend,
+            Arc::clone(&clk),
+            1,
+            TicketLifetime::new(3600).unwrap(),
+            true,
+            16,
+        )
+        .with_max_resumption_lifetime(Some(Duration::from_secs(5000)));
+
+        // At +4000s from authentication, only 1000s remain -> lifetime clamped to 1000s.
+        clk.advance(Duration::from_secs(4000)).unwrap();
+        let mut issuing = policy.issuing(&session(start));
+        let slot = now(issuing.next()).unwrap();
+        let ticket = now(slot.seal(psk(1), &TicketNonce::new([1]).unwrap(), 1)).unwrap();
+        assert_eq!(ticket.lifetime().seconds(), 1000);
+
+        // Ticket opens before the absolute window expires.
+        clk.advance(Duration::from_secs(999)).unwrap();
+        assert!(now(policy.open(&offered(&[ticket.ticket()]))).is_some());
+
+        // At +5000s (0s left < 1s), issuing stops and open filters out the expired entry.
+        clk.advance(Duration::from_secs(1)).unwrap();
+        assert!(now(policy.issuing(&session(start)).next()).is_none());
+        assert!(now(policy.open(&offered(&[ticket.ticket()]))).is_none());
+        assert!(policy.is_empty());
+
+        // With `None`, issuing and opening continue past 7 days.
+        let unlimited = policy.with_max_resumption_lifetime(None);
+        clk.advance(Duration::from_secs(8 * 86_400)).unwrap();
+        let mut issuing = unlimited.issuing(&session(start));
+        let slot = now(issuing.next()).unwrap();
+        let ticket = now(slot.seal(psk(2), &TicketNonce::new([2]).unwrap(), 2)).unwrap();
+        assert_eq!(ticket.lifetime().seconds(), 3600);
+        assert!(now(unlimited.open(&offered(&[ticket.ticket()]))).is_some());
+    }
+
+    #[test]
+    fn evict_oldest_replaces_oldest_entry_and_handles_zero_capacity() {
+        let clk = clock();
+        let policy = table(&clk, true, 2).with_full_policy(TableFullPolicy::EvictOldest);
+        let first = issue(&policy, 1);
+        let second = issue(&policy, 2);
+        let third = issue(&policy, 3);
+        assert_eq!(policy.len(), 2);
+        // Oldest (`first`) was evicted; `second` and `third` remain openable.
+        assert!(now(policy.open(&offered(&[&first]))).is_none());
+        assert!(now(policy.open(&offered(&[&second]))).is_some());
+        assert!(now(policy.open(&offered(&[&third]))).is_some());
+
+        // Capacity 0 with EvictOldest safely returns TableFull without panicking.
+        let zero = table(&clk, true, 0).with_full_policy(TableFullPolicy::EvictOldest);
+        let slot = now(zero
+            .issuing(&session(crate::clock::Clock::now(&clk)))
+            .next())
+        .unwrap();
+        assert!(matches!(
+            now(slot.seal(psk(4), &TicketNonce::new([4]).unwrap(), 4)),
+            Err(SealTicketError::TableFull)
+        ));
     }
 }
