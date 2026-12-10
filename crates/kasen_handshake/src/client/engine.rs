@@ -73,7 +73,7 @@ use crate::{
         split_write,
     },
     extension::{
-        OpaqueData,
+        BlockEntry, ExtensionType, OpaqueData,
         alpn::{ProtocolName, ProtocolNameList},
         cookie::Cookie,
         key_share::{ClientShares, KeyShareEntry},
@@ -102,7 +102,7 @@ use crate::{
             codec::{ReadEncryptedExtensionsError, read_encrypted_extensions},
         },
         new_session_ticket::{
-            NewSessionTicketExtension,
+            NewSessionTicket, NewSessionTicketExtension,
             codec::{ReadNewSessionTicketError, read_new_session_ticket},
         },
         server_hello::{
@@ -120,7 +120,7 @@ use crate::{
     verify::{CertificateVerifier, SubjectPublicKey, public_key::SchemeKeyMismatchError},
     version::ProtocolVersion,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeSet, vec, vec::Vec};
 use bytes::Bytes;
 use core::pin::Pin;
 use nitori_call::{LentAccess, ReceiverAccess, ReceiverFamily, call, capability};
@@ -461,16 +461,6 @@ where
     E::read_tickets(state, host).await
 }
 
-/// An extension EncryptedExtensions carries that the client did not ask
-/// for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UnsolicitedExtension {
-    /// `application_layer_protocol_negotiation`, without protocols offered.
-    ApplicationLayerProtocolNegotiation,
-    /// `early_data`, without 0-RTT offered.
-    EarlyData,
-}
-
 /// How a client's handshake fails with an alert.
 ///
 /// `V` is the failure of the certificate verifier.
@@ -611,17 +601,28 @@ pub enum ClientAlertError<V> {
     /// The server selected a protocol the client did not offer.
     #[snafu(display("server selected an unoffered application protocol"))]
     UnofferedProtocol,
-    /// EncryptedExtensions answers an extension the client did not send
-    /// (RFC 9846 §4.3).
+    /// A server message carries an extension the corresponding
+    /// ClientHello did not offer (RFC 9846 §4.3).
     #[snafu(display("unsolicited {extension:?}"))]
     Unsolicited {
-        /// The extension.
-        extension: UnsolicitedExtension,
+        /// The extension type that was not offered in the corresponding ClientHello.
+        extension: ExtensionType,
     },
     /// The server accepted 0-RTT without accepting the first PSK
     /// (RFC 9846 §4.3.10).
     #[snafu(display("0-RTT accepted without the PSK"))]
     EarlyDataWithoutPsk,
+    /// The server accepted 0-RTT with another cipher suite than the
+    /// ticket's (RFC 9846 §4.3.10).
+    #[snafu(display("0-RTT accepted with {suite:?}, which differs from the ticket's"))]
+    EarlyDataCipherSuite {
+        /// The suite selected in ServerHello.
+        suite: CipherSuite,
+    },
+    /// The server accepted 0-RTT with another application protocol than the
+    /// ticket's (RFC 9846 §4.3.10).
+    #[snafu(display("0-RTT accepted with an application protocol differing from the ticket's"))]
+    EarlyDataApplicationProtocol,
     /// The CertificateRequest could not be read.
     #[snafu(display("CertificateRequest read failed"))]
     CertificateRequest {
@@ -713,6 +714,8 @@ impl<V: CallsForAlert> CallsForAlert for ClientAlertError<V> {
             | Self::PskHash
             | Self::UnofferedProtocol
             | Self::EarlyDataWithoutPsk
+            | Self::EarlyDataCipherSuite { .. }
+            | Self::EarlyDataApplicationProtocol
             | Self::UnofferedScheme { .. }
             | Self::CertificateRequestContext
             | Self::CertificateContext => AlertDescription::ILLEGAL_PARAMETER,
@@ -822,6 +825,61 @@ fn offered_suite<C, V, W: ClientHandshakeCapability>(
 /// The age of the ticket of `offered`, as the ClientHello states it now.
 fn ticket_age<C>(offered: &OfferedTicket<C>, clock: &impl Clock) -> u32 {
     offered.ticket.obfuscated_ticket_age(clock.now())
+}
+
+/// The extension types that `hello` offered on the wire.
+fn client_hello_extensions(hello: &ClientHello<Bytes>) -> BTreeSet<ExtensionType> {
+    hello
+        .extensions()
+        .iter()
+        .map(ClientHelloExtension::extension_type)
+        .collect()
+}
+
+/// Checks that every extension in `extensions` was offered in the
+/// corresponding ClientHello, or equals `allowed_extra`.
+fn check_extensions<V, W: ClientHandshakeCapability>(
+    extensions: impl IntoIterator<Item = ExtensionType>,
+    offered: &BTreeSet<ExtensionType>,
+    allowed_extra: Option<ExtensionType>,
+) -> Result<(), Failed<V, W>> {
+    for extension in extensions {
+        if !offered.contains(&extension) && allowed_extra != Some(extension) {
+            return Err(alert(ClientAlertError::Unsolicited { extension }));
+        }
+    }
+    Ok(())
+}
+
+/// Builds a [`StoredTicket`] from the received ticket and connection state,
+/// copying byte slices out of the received message buffers.
+#[allow(clippy::too_many_arguments)]
+fn stored_ticket<B: TlsCrypto>(
+    received: &NewSessionTicket<Bytes>,
+    resumption: &ResumptionSecret<Client, B>,
+    suite: CipherSuite,
+    received_at: time::UtcDateTime,
+    early_data: bool,
+    selected_protocol: Option<&ProtocolName<Bytes>>,
+    peer_parameters: &Bytes,
+    identity: &SubjectPublicKey,
+) -> StoredTicket {
+    StoredTicket {
+        ticket: Bytes::copy_from_slice(received.ticket()),
+        psk: resumption.ticket_psk(received.ticket_nonce()),
+        suite,
+        ticket_age_add: received.ticket_age_add(),
+        lifetime: received.ticket_lifetime(),
+        received_at,
+        early_data,
+        application_protocol: selected_protocol.map(|protocol| {
+            // invariant: `protocol.name()` was already validated as a `ProtocolName`.
+            ProtocolName::new(Bytes::copy_from_slice(protocol.name()))
+                .expect("a valid protocol name")
+        }),
+        transport_parameters: Bytes::copy_from_slice(peer_parameters),
+        identity: identity.clone(),
+    }
 }
 
 /// A copy of a PSK, which the chain consumes.
@@ -1082,12 +1140,15 @@ pub struct ClientHelloWrittenState<B: TlsCrypto, K, V, P, Z, A, G> {
     transport_parameters: OpaqueData<Bytes>,
     random: HelloRandom,
     sent: Sent<B>,
+    offered_extensions: BTreeSet<ExtensionType>,
     early_offered: bool,
 }
 
 /// The state of a client's handshake after the ServerHello is read: what
 /// authenticating the server and the Finished messages need.
-pub struct ServerHelloReadState<B: TlsCrypto, K, V, P, Z, G> {
+///
+/// `A` is the attempt of the offering and `G` the key log.
+pub struct ServerHelloReadState<B: TlsCrypto, K, V, P, Z, A, G> {
     tickets: K,
     verifier: V,
     certificates: P,
@@ -1102,6 +1163,8 @@ pub struct ServerHelloReadState<B: TlsCrypto, K, V, P, Z, G> {
     suite: SupportedSuite<B>,
     selected_psk: Option<PskIndex>,
     early: EarlyOffer,
+    offered_extensions: BTreeSet<ExtensionType>,
+    retried_group: Option<(A, Supported<B, NamedGroup>)>,
     handshake: HandshakeSecret<Client, B>,
 }
 
@@ -1146,7 +1209,7 @@ where
     type Crypto = B;
     type AlertError = ClientAlertError<V::Error>;
     type ClientHelloWrittenState = ClientHelloWrittenState<B, K, V, P, Z, F::Attempt, G>;
-    type ServerHelloReadState = ServerHelloReadState<B, K, V, P, Z, G>;
+    type ServerHelloReadState = ServerHelloReadState<B, K, V, P, Z, F::Attempt, G>;
     type ClientHandshakeCompletedState = ClientHandshakeCompletedState<B, K, Z>;
 
     async fn write_client_hello<W: ClientHandshakeCapability>(
@@ -1232,6 +1295,7 @@ where
                 }),
             )
             .map_err(alert)?;
+        let offered_extensions = client_hello_extensions(&hello);
         let (first, psk) = match &ticket {
             Some(offered) => {
                 let (encoded, chain) = bind(
@@ -1286,6 +1350,7 @@ where
             transport_parameters,
             random,
             sent: Sent::First { hello: first, psk },
+            offered_extensions,
             early_offered: offered.is_some(),
         };
         Ok((offered, state))
@@ -1312,8 +1377,10 @@ where
             transport_parameters,
             random,
             mut sent,
+            mut offered_extensions,
             early_offered,
         } = state;
+        let mut retried_group = None;
         let (server_hello, encoded_server_hello) = loop {
             let message =
                 read_message::<W, _>(host, limits, None, &[ReceivedMessageType::ServerHello])
@@ -1335,6 +1402,11 @@ where
                     _ => None,
                 }
             }))?;
+            check_extensions::<V::Error, W>(
+                retry.extensions().iter().map(BlockEntry::extension_type),
+                &offered_extensions,
+                Some(ExtensionType::COOKIE),
+            )?;
             if retry.legacy_session_id_echo() != &LegacySessionId::EMPTY {
                 return Err(alert(ClientAlertError::SessionIdEcho));
             }
@@ -1349,9 +1421,7 @@ where
                         .copied()
                         .filter(|offered| !offer.key_share_groups().contains(offered))
                         .ok_or(alert(ClientAlertError::RetryGroup { group }))?;
-                    if let Some(attempt) = attempt.take() {
-                        attempt.retried(supported);
-                    }
+                    retried_group = attempt.take().map(|attempt| (attempt, supported));
                     exchanges = vec![
                         KeyExchange::start(&backend, supported)
                             .map_err(|source| alert(ClientAlertError::KeyGeneration { source }))?,
@@ -1389,6 +1459,7 @@ where
                     }),
                 )
                 .map_err(alert)?;
+            offered_extensions = client_hello_extensions(&hello);
             let (second, chain) = bind(&hello, transcript, ticket);
             write_message::<W, _>(host, &second).await?;
             sent = Sent::Second {
@@ -1398,6 +1469,14 @@ where
         };
         drop(attempt);
         check_version::<V::Error, W>(server_hello.supported_versions())?;
+        check_extensions::<V::Error, W>(
+            server_hello
+                .extensions()
+                .iter()
+                .map(BlockEntry::extension_type),
+            &offered_extensions,
+            None,
+        )?;
         if server_hello.legacy_session_id_echo() != &LegacySessionId::EMPTY {
             return Err(alert(ClientAlertError::SessionIdEcho));
         }
@@ -1485,6 +1564,8 @@ where
             suite,
             selected_psk,
             early,
+            offered_extensions,
+            retried_group,
             handshake,
         };
         Ok((read, state))
@@ -1515,6 +1596,8 @@ where
             suite,
             selected_psk,
             early,
+            offered_extensions,
+            retried_group,
             handshake,
         } = state;
         move_to::<W, _>(host, CryptoLevel::Handshake)?;
@@ -1530,6 +1613,14 @@ where
         .await?;
         let extensions = read_encrypted_extensions(&mut message.encoded().clone())
             .map_err(|source| alert(ClientAlertError::EncryptedExtensions { source }))?;
+        check_extensions::<V::Error, W>(
+            extensions
+                .extensions()
+                .iter()
+                .map(BlockEntry::extension_type),
+            &offered_extensions,
+            None,
+        )?;
         let peer_parameters = extensions
             .quic_transport_parameters()
             .ok_or(alert(ClientAlertError::MissingTransportParameters))?
@@ -1548,7 +1639,7 @@ where
             (None, None) => {}
             (None, Some(_)) => {
                 return Err(alert(ClientAlertError::Unsolicited {
-                    extension: UnsolicitedExtension::ApplicationLayerProtocolNegotiation,
+                    extension: ExtensionType::APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
                 }));
             }
             (Some(_), None) => return Err(alert(ClientAlertError::NoApplicationProtocol)),
@@ -1570,13 +1661,25 @@ where
             (EarlyOffer::NotOffered, false) => EarlyDataOutcome::NotOffered,
             (EarlyOffer::NotOffered | EarlyOffer::Withdrawn, true) => {
                 return Err(alert(ClientAlertError::Unsolicited {
-                    extension: UnsolicitedExtension::EarlyData,
+                    extension: ExtensionType::EARLY_DATA,
                 }));
             }
             (EarlyOffer::Offered, true) if selected_psk != Some(PskIndex::new(0)) => {
                 return Err(alert(ClientAlertError::EarlyDataWithoutPsk));
             }
-            (EarlyOffer::Offered, true) => EarlyDataOutcome::Accepted,
+            (EarlyOffer::Offered, true) => {
+                // invariant: `EarlyOffer::Offered` is only produced when a ticket was offered.
+                let offered_ticket = ticket.as_ref().expect("the ticket of the offered 0-RTT");
+                if suite.suite() != offered_ticket.ticket.suite {
+                    return Err(alert(ClientAlertError::EarlyDataCipherSuite {
+                        suite: suite.suite(),
+                    }));
+                }
+                if selected_protocol != offered_ticket.ticket.application_protocol {
+                    return Err(alert(ClientAlertError::EarlyDataApplicationProtocol));
+                }
+                EarlyDataOutcome::Accepted
+            }
             (EarlyOffer::Offered | EarlyOffer::Withdrawn, false) => EarlyDataOutcome::Rejected,
         };
         host.peer(&peer_parameters)
@@ -1621,6 +1724,13 @@ where
                         .map_err(|source| alert(ClientAlertError::Certificate { source }))?;
                 if !certificate.certificate_request_context().is_empty() {
                     return Err(alert(ClientAlertError::CertificateContext));
+                }
+                for entry in certificate.certificates().entries() {
+                    check_extensions::<V::Error, W>(
+                        entry.extensions().iter().map(BlockEntry::extension_type),
+                        &offered_extensions,
+                        None,
+                    )?;
                 }
                 let leaf = verifier
                     .verify(&target, certificate.certificates().entries())
@@ -1673,6 +1783,9 @@ where
         let (mut master, one_rtt) = authenticated
             .server_finished(&message)
             .map_err(|source| alert(ClientAlertError::Finished { source }))?;
+        if let Some((attempt, supported)) = retried_group {
+            attempt.retried(supported);
+        }
         key_log.log(
             KeyLogLabel::ClientTrafficSecret0,
             &random,
@@ -1786,19 +1899,193 @@ where
             }
             tickets.store(
                 &target,
-                StoredTicket {
-                    ticket: received.ticket().clone(),
-                    psk: resumption.ticket_psk(received.ticket_nonce()),
-                    suite: suite.suite(),
-                    ticket_age_add: received.ticket_age_add(),
-                    lifetime: received.ticket_lifetime(),
-                    received_at: clock.now(),
+                stored_ticket(
+                    &received,
+                    &resumption,
+                    suite.suite(),
+                    clock.now(),
                     early_data,
-                    application_protocol: selected_protocol.clone(),
-                    transport_parameters: peer_parameters.clone(),
-                    identity: ticket_identity.clone(),
-                },
+                    selected_protocol.as_ref(),
+                    &peer_parameters,
+                    &ticket_identity,
+                ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        client::ticket::TakeOnceTicketMap,
+        clock::ManualClock,
+        extension::{alpn::ProtocolName, early_data::MaxEarlyDataSize},
+        message::{
+            encrypted_extensions::{
+                EncryptedExtensions, EncryptedExtensionsExtension,
+                codec::write_encrypted_extensions,
+            },
+            new_session_ticket::{
+                NewSessionTicket, TicketLifetime, TicketNonce, codec::write_new_session_ticket,
+            },
+            server_hello::{ServerHello, ServerHelloExtension, codec::write_server_hello},
+        },
+        role::Server,
+        schedule::HandshakeSecret,
+    };
+    use core::time::Duration;
+    use nitori_crypto::{Hash as _, KeyExchange};
+    use nitori_crypto_aws_lc::AwsLcBackend;
+    use nitori_sync::RefCellSynchronization;
+    use std::hash::RandomState;
+    use time::UtcDateTime;
+
+    fn ranges_disjoint(a: &[u8], b: &[u8]) -> bool {
+        let a_start = a.as_ptr().addr();
+        let a_end = a_start + a.len();
+        let b_start = b.as_ptr().addr();
+        let b_end = b_start + b.len();
+        a_end <= b_start || b_end <= a_start
+    }
+
+    fn resumption_secret(backend: &AwsLcBackend) -> ResumptionSecret<Client, AwsLcBackend> {
+        let hash = backend.hash_algorithm(HashAlgorithm::Sha256).unwrap();
+        let psk = ResumptionPsk::new(Secret::new(&[0x55; 32]).unwrap());
+        let ch = encode(4, |dst| dst.extend_from_slice(&[1, 0, 0, 0]));
+        let group = backend.named_group(NamedGroup::X25519).unwrap();
+        let client_kex = KeyExchange::start(backend, group).unwrap();
+        let server_kex = KeyExchange::start(backend, group).unwrap();
+        let server_share = KeyShareEntry::new(
+            NamedGroup::X25519,
+            Bytes::copy_from_slice(server_kex.share().as_bytes()),
+        )
+        .unwrap();
+        let sh = ServerHello::new(
+            ProtocolVersion::TLS_1_2,
+            HelloRandom([0x22; 32]),
+            LegacySessionId::EMPTY,
+            CipherSuite::TLS_AES_128_GCM_SHA256,
+            vec![
+                ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
+                ServerHelloExtension::KeyShare(server_share),
+                ServerHelloExtension::PreSharedKey(PskIndex::new(0)),
+            ],
+        )
+        .unwrap();
+        let sh_bytes = encode(sh.encoded_len(), |dst| write_server_hello(dst, &sh));
+        let client_share_bytes = client_kex.share().as_bytes().to_vec();
+        let client_shared = client_kex.complete(server_kex.share().as_bytes()).unwrap();
+        let server_shared = server_kex.complete(&client_share_bytes).unwrap();
+        let (client_hs, _): (HandshakeSecret<Client, _>, _) =
+            Transcript::<Client, _>::new(backend, hash)
+                .add(&ch)
+                .early_secret_with_psk(copy_psk(&psk))
+                .server_hello(client_shared, &sh_bytes, Some(PskIndex::new(0)))
+                .unwrap();
+        let (server_hs, _): (HandshakeSecret<Server, _>, _) =
+            Transcript::<Server, _>::new(backend, hash)
+                .add(&ch)
+                .early_secret_with_psk(psk)
+                .server_hello(server_shared, &sh_bytes);
+        let Authentication::Resumed(client_auth) = client_hs.authentication() else {
+            unreachable!("resumed with PSK");
+        };
+        let (_, server_finished, _) = server_hs.server_finished();
+        let (client_main, _) = client_auth.server_finished(&server_finished).unwrap();
+        let (resumption, _) = client_main.client_finished();
+        resumption
+    }
+
+    #[test]
+    fn stored_ticket_copies_bytes_out_of_received_message_buffers() {
+        let backend = AwsLcBackend;
+        let resumption = resumption_secret(&backend);
+        let now = UtcDateTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let clock = ManualClock::<RefCellSynchronization>::new(now);
+        let store = TakeOnceTicketMap::<_, RefCellSynchronization, RandomState>::new(
+            &clock,
+            Duration::from_secs(3600),
+            4,
+        );
+        let target = ServerTarget::from_host_name("example.com").unwrap();
+
+        let alpn = ProtocolName::new(Bytes::from_static(b"h3")).unwrap();
+        let tp = OpaqueData::new(Bytes::from_static(b"server-transport-params")).unwrap();
+        let ee = EncryptedExtensions::new(vec![
+            EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(alpn.clone()),
+            EncryptedExtensionsExtension::QuicTransportParameters(tp.clone()),
+        ])
+        .unwrap();
+        let ee_buf = encode(ee.encoded_len(), |dst| write_encrypted_extensions(dst, &ee));
+        let parsed_ee = read_encrypted_extensions(&mut ee_buf.clone()).unwrap();
+        let peer_parameters = parsed_ee.quic_transport_parameters().unwrap().clone();
+        let selected_protocol = parsed_ee
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext {
+                EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(p) => {
+                    Some(p.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        let ticket_bytes = Bytes::from_static(b"opaque-ticket-payload-for-isolation-test");
+        let nst = NewSessionTicket::new(
+            TicketLifetime::new(600).unwrap(),
+            0x1234_5678,
+            TicketNonce::new(Bytes::from_static(b"nonce-01")).unwrap(),
+            ticket_bytes.clone(),
+            vec![NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC)],
+        )
+        .unwrap();
+        let nst_buf = encode(nst.encoded_len(), |dst| write_new_session_ticket(dst, &nst));
+        let parsed_nst = read_new_session_ticket(&mut nst_buf.clone()).unwrap();
+
+        // Sanity check: the parsed slices indeed point into the source message buffers.
+        assert!(!ranges_disjoint(&peer_parameters, &ee_buf));
+        assert!(!ranges_disjoint(selected_protocol.name(), &ee_buf));
+        assert!(!ranges_disjoint(parsed_nst.ticket(), &nst_buf));
+
+        // ED25519 SPKI.
+        let spki = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 1, 2, 3, 4, 5,
+            6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            29, 30, 31, 32,
+        ];
+        let identity = SubjectPublicKey::from_spki(&spki).unwrap();
+        store.store(
+            &target,
+            stored_ticket(
+                &parsed_nst,
+                &resumption,
+                CipherSuite::TLS_AES_128_GCM_SHA256,
+                now,
+                true,
+                Some(&selected_protocol),
+                &peer_parameters,
+                &identity,
+            ),
+        );
+
+        let stored = store.take(&target).unwrap();
+        assert_eq!(stored.ticket.as_ref(), ticket_bytes.as_ref());
+        assert_eq!(stored.transport_parameters.as_ref(), tp.data().as_ref());
+        assert_eq!(
+            stored
+                .application_protocol
+                .as_ref()
+                .map(|p| p.name().as_ref()),
+            Some(alpn.name().as_ref())
+        );
+
+        assert!(ranges_disjoint(&stored.ticket, &nst_buf));
+        assert!(ranges_disjoint(&stored.ticket, &ee_buf));
+        assert!(ranges_disjoint(&stored.transport_parameters, &ee_buf));
+        assert!(ranges_disjoint(&stored.transport_parameters, &nst_buf));
+        let stored_alpn = stored.application_protocol.as_ref().unwrap().name();
+        assert!(ranges_disjoint(stored_alpn, &ee_buf));
+        assert!(ranges_disjoint(stored_alpn, &nst_buf));
     }
 }

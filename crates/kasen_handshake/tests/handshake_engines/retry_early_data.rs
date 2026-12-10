@@ -3,7 +3,7 @@
 
 use super::*;
 use kasen_handshake::{
-    client::engine::UnsolicitedExtension,
+    extension::ExtensionType,
     key_log::{KeyLog, KeyLogLabel},
 };
 use nitori_crypto::{Hkdf as _, Hmac as _, RunningHash as _, Secret};
@@ -162,7 +162,7 @@ fn early_data_accepted_after_a_retry_fails_with_unsupported_extension() {
         matches!(
             end.as_ref().and_then(|end| end.as_ref().err()?.failure()),
             Some(ClientAlertError::Unsolicited {
-                extension: UnsolicitedExtension::EarlyData
+                extension: ExtensionType::EARLY_DATA
             })
         ),
         "{end:?}"
