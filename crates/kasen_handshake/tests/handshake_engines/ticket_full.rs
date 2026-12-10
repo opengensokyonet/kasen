@@ -37,7 +37,11 @@ where
     let first = kasen_handshake::server::engine::read_first_client_hello(host, limits)
         .await
         .map_err(|error| error.map(Into::into, W::convert_read_error))?;
-    let (written, state) = tls.write_server_hello(first, host).await?;
+    let kasen_handshake::server::engine::ServerHelloWriteOutcome::ServerHello(written, state) =
+        tls.write_server_hello(first, host).await?
+    else {
+        unreachable!("no HRR expected in ticket_full tests");
+    };
     yield steps::ServerEvent::ServerHelloWritten(written);
     let (send, state) = E::write_server_finished(state, host).await?;
     yield steps::ServerEvent::ServerFinishedWritten(send);

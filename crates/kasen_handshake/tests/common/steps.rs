@@ -3,8 +3,8 @@
 
 use kasen_handshake::{
     client::engine::{
-        ClientHandshakeCapability, ClientHandshakeCompleted, ClientHandshakeSteps, ClientTransport,
-        EarlyDataOffered, ServerHelloRead,
+        ClientHandshakeCapability, ClientHandshakeSteps, ClientTransport, EarlyDataOffered,
+        EncryptedExtensionsRead, ServerFinishedRead, ServerHelloRead, ServerHelloReadOutcome,
     },
     crypto::TlsCrypto,
     engine::HandshakeError,
@@ -12,14 +12,16 @@ use kasen_handshake::{
     schedule::OneRttSendTrafficSecret,
     server::engine::{
         FirstClientHello, ServerHandshakeCapability, ServerHandshakeCompleted,
-        ServerHandshakeSteps, ServerHelloWritten, ServerTransport, read_first_client_hello,
+        ServerHandshakeSteps, ServerHelloWriteOutcome, ServerHelloWritten, ServerTransport,
+        read_first_client_hello,
     },
 };
 use nitori_call::{LentAccess, call};
 
 /// What a server's steps return, in this order.
 pub enum ServerEvent<C: TlsCrypto, T> {
-    /// [`ServerHandshakeSteps::write_server_hello`].
+    /// [`ServerHandshakeSteps::write_server_hello`] or
+    /// [`ServerHandshakeSteps::write_retried_server_hello`].
     ServerHelloWritten(ServerHelloWritten<T>),
     /// [`ServerHandshakeSteps::write_server_finished`].
     ServerFinishedWritten(OneRttSendTrafficSecret),
@@ -31,10 +33,13 @@ pub enum ServerEvent<C: TlsCrypto, T> {
 pub enum ClientEvent<C: TlsCrypto> {
     /// [`ClientHandshakeSteps::write_client_hello`], when it offers 0-RTT.
     EarlyDataOffered(EarlyDataOffered),
-    /// [`ClientHandshakeSteps::read_server_hello`].
+    /// [`ClientHandshakeSteps::read_server_hello`] or
+    /// [`ClientHandshakeSteps::read_retried_server_hello`].
     ServerHelloRead(ServerHelloRead),
+    /// [`ClientHandshakeSteps::read_encrypted_extensions`].
+    EncryptedExtensionsRead(EncryptedExtensionsRead),
     /// [`ClientHandshakeSteps::read_server_finished`].
-    Completed(ClientHandshakeCompleted<C>),
+    ServerFinishedRead(ServerFinishedRead<C>),
 }
 
 /// The failures of a server's steps.
@@ -62,7 +67,13 @@ where
     let first = read_first_client_hello(host, limits)
         .await
         .map_err(|error| error.map(Into::into, W::convert_read_error))?;
-    let (written, state) = tls.write_server_hello(first, host).await?;
+    let (written, state) = match tls.write_server_hello(first, host).await? {
+        ServerHelloWriteOutcome::HelloRetryRequest(_retry, state) => {
+            let state = E::read_retried_client_hello(state, host).await?;
+            E::write_retried_server_hello(state, host).await?
+        }
+        ServerHelloWriteOutcome::ServerHello(written, state) => (written, state),
+    };
     yield ServerEvent::ServerHelloWritten(written);
     let (send, state) = E::write_server_finished(state, host).await?;
     yield ServerEvent::ServerFinishedWritten(send);
@@ -86,7 +97,13 @@ where
     E: ServerHandshakeSteps,
     W: ServerHandshakeCapability<<E as ServerHandshakeSteps>::Target>,
 {
-    let (written, state) = tls.write_server_hello(first, host).await?;
+    let (written, state) = match tls.write_server_hello(first, host).await? {
+        ServerHelloWriteOutcome::HelloRetryRequest(_retry, state) => {
+            let state = E::read_retried_client_hello(state, host).await?;
+            E::write_retried_server_hello(state, host).await?
+        }
+        ServerHelloWriteOutcome::ServerHello(written, state) => (written, state),
+    };
     yield ServerEvent::ServerHelloWritten(written);
     let (send, state) = E::write_server_finished(state, host).await?;
     yield ServerEvent::ServerFinishedWritten(send);
@@ -113,9 +130,18 @@ where
     if let Some(offered) = offered {
         yield ClientEvent::EarlyDataOffered(offered);
     }
-    let (read, state) = E::read_server_hello(state, host).await?;
+    let (read, state) = match E::read_server_hello(state, host).await? {
+        ServerHelloReadOutcome::HelloRetryRequest(_retry, state) => {
+            let state = E::write_retry_client_hello(state, host).await?;
+            E::read_retried_server_hello(state, host).await?
+        }
+        ServerHelloReadOutcome::ServerHello(read, state) => (read, state),
+    };
     yield ClientEvent::ServerHelloRead(read);
-    let (completed, state) = E::read_server_finished(state, host).await?;
-    yield ClientEvent::Completed(completed);
+    let (ee, state) = E::read_encrypted_extensions(state, host).await?;
+    yield ClientEvent::EncryptedExtensionsRead(ee);
+    let (finished, state) = E::read_server_finished(state, host).await?;
+    yield ClientEvent::ServerFinishedRead(finished);
+    let state = E::write_client_finished(state, host).await?;
     E::read_tickets(state, host).await
 }

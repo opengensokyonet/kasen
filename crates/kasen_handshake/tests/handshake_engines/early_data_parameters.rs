@@ -257,13 +257,15 @@ fn ordinary_psk_resumption_allows_changed_suite_and_alpn_when_early_data_is_reje
         })) if selected.application_protocol == Some(h2())
     ));
     assert!(matches!(
-        run.client_events.last(),
-        Some(ClientEvent::Completed(ClientHandshakeCompleted {
-            application_protocol,
-            early_data: EarlyDataOutcome::Rejected,
-            identity,
-            ..
-        })) if application_protocol == &Some(h2())
+        run.client_events.as_slice(),
+        [
+            ..,
+            ClientEvent::EncryptedExtensionsRead(EncryptedExtensionsRead {
+                application_protocol,
+                early_data: EarlyDataOutcome::Rejected,
+            }),
+            ClientEvent::ServerFinishedRead(ServerFinishedRead { identity, .. }),
+        ] if application_protocol == &Some(h2())
             && *identity == ServerIdentity::Resumed(leaf_key())
     ));
 }

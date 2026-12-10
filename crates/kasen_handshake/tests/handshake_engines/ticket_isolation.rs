@@ -35,18 +35,15 @@ fn stored_ticket_detaches_from_received_encrypted_extensions_and_completed_slice
     );
     assert!(matches!(run.server_end, Some(Ok(()))));
 
-    let completed = run
+    let ee = run
         .client_events
         .iter()
         .find_map(|event| match event {
-            ClientEvent::Completed(completed) => Some(completed),
+            ClientEvent::EncryptedExtensionsRead(ee) => Some(ee),
             _ => None,
         })
-        .expect("client completed");
-    let completed_alpn = completed
-        .application_protocol
-        .as_ref()
-        .expect("ALPN selected");
+        .expect("client read EncryptedExtensions");
+    let completed_alpn = ee.application_protocol.as_ref().expect("ALPN selected");
     let completed_alpn_addr = completed_alpn.name().as_ptr().addr();
     let completed_alpn_len = completed_alpn.name().len();
 

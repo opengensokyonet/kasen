@@ -36,8 +36,8 @@ use kasen_handshake::{
     client::{
         ServerTarget,
         engine::{
-            ClientHandshake, ClientHandshakeCompleted, ClientHandshakeSettings, EarlyDataOffered,
-            EarlyDataOutcome, ServerHelloRead, ServerIdentity,
+            ClientHandshake, ClientHandshakeSettings, EarlyDataOffered, EarlyDataOutcome,
+            EncryptedExtensionsRead, ServerFinishedRead, ServerHelloRead, ServerIdentity,
         },
         identity::NoClientCertificate,
         offering::PreferenceOffering,
@@ -691,12 +691,14 @@ mod client_engine {
                 aead,
                 secrets: handshake,
             }),
-            Event::Completed(ClientHandshakeCompleted {
+            Event::EncryptedExtensionsRead(EncryptedExtensionsRead {
+                application_protocol,
+                early_data,
+            }),
+            Event::ServerFinishedRead(ServerFinishedRead {
                 secrets,
                 exporter,
                 identity,
-                application_protocol,
-                early_data,
             }),
         ] = events
         else {

@@ -18,23 +18,36 @@
 //!    ticket, for the server to send tickets. When it offers 0-RTT, it
 //!    returns [`EarlyDataOffered`].
 //! 2. [`read_server_hello`](ClientHandshakeSteps::read_server_hello) reads
-//!    the ServerHello, or a HelloRetryRequest, after which it writes the
-//!    second ClientHello and reads the ServerHello; it returns
+//!    one message at Initial: either a HelloRetryRequest, returning
+//!    [`ServerHelloReadOutcome::HelloRetryRequest`] with
+//!    [`HelloRetryRequestRead`], or the ServerHello, returning
+//!    [`ServerHelloReadOutcome::ServerHello`] with [`ServerHelloRead`].
+//! 3. [`write_retry_client_hello`](ClientHandshakeSteps::write_retry_client_hello)
+//!    follows a HelloRetryRequest: it generates a new key share if asked,
+//!    writes the second ClientHello without `early_data` (RFC 8446 §4.2.10),
+//!    and binds any matching ticket over the transcript containing the
+//!    HelloRetryRequest.
+//! 4. [`read_retried_server_hello`](ClientHandshakeSteps::read_retried_server_hello)
+//!    reads the ServerHello after the second ClientHello, rejecting a second
+//!    HelloRetryRequest or a changed cipher suite, and returns
 //!    [`ServerHelloRead`].
-//! 3. [`read_server_finished`](ClientHandshakeSteps::read_server_finished)
-//!    moves both streams to Handshake, reads EncryptedExtensions and hands
-//!    the server's transport parameters to the connection. It authenticates
-//!    the server: with its certificate, verified by the
+//! 5. [`read_encrypted_extensions`](ClientHandshakeSteps::read_encrypted_extensions)
+//!    moves both streams to Handshake, reads EncryptedExtensions, checks the
+//!    application protocol and 0-RTT outcome, hands the server's transport
+//!    parameters to the connection, and returns [`EncryptedExtensionsRead`].
+//! 6. [`read_server_finished`](ClientHandshakeSteps::read_server_finished)
+//!    authenticates the server: with its certificate, verified by the
 //!    [`CertificateVerifier`], and CertificateVerify, whose scheme must fit
 //!    the certificate's key; or with the PSK the server accepted, keeping
-//!    the identity the ticket recorded. It reads the server's Finished,
+//!    the identity the ticket recorded. It verifies the server's Finished
+//!    and returns [`ServerFinishedRead`].
+//! 7. [`write_client_finished`](ClientHandshakeSteps::write_client_finished)
 //!    writes an empty Certificate when the server asked for one (currently only
 //!    [`ClientCertificateSelection<Presented = !>`], such as
 //!    [`NoClientCertificate`](crate::client::identity::NoClientCertificate), is
-//!    supported, so no client CertificateVerify is sent), and writes its own
-//!    Finished: the handshake is complete, and it returns
-//!    [`ClientHandshakeCompleted`].
-//! 4. [`read_tickets`](ClientHandshakeSteps::read_tickets) moves both
+//!    supported, so no client CertificateVerify is sent) and writes its own
+//!    Finished.
+//! 8. [`read_tickets`](ClientHandshakeSteps::read_tickets) moves both
 //!    streams to 1-RTT and keeps the tickets of the NewSessionTicket
 //!    messages the server sends, for as long as it runs; a ticket that
 //!    allows 0-RTT with a max_early_data_size other than 0xffffffff ends it
@@ -45,7 +58,9 @@
 //!
 //! Each step is also a `nitori_call` operation for every
 //! [`ClientHandshakeSteps`], through [`write_client_hello_step`],
-//! [`read_server_hello_step`], [`read_server_finished_step`] and
+//! [`read_server_hello_step`], [`write_retry_client_hello_step`],
+//! [`read_retried_server_hello_step`], [`read_encrypted_extensions_step`],
+//! [`read_server_finished_step`], [`write_client_finished_step`] and
 //! [`read_tickets_step`]: `#[call]` generates their operation structs
 //! ([`WriteClientHelloStep`] and so on), each with a `new` constructor
 //! taking the state, and their extension traits. `#[capability]` generates
@@ -113,7 +128,7 @@ use crate::{
     role::Client,
     schedule::{
         Authentication, CertificateVerifyError, Exporter, FinishedError, HandshakeSecret,
-        HandshakeTrafficSecrets, OneRttTrafficSecrets, PskEarlySecret, ResumptionPsk,
+        HandshakeTrafficSecrets, MainSecret, OneRttTrafficSecrets, PskEarlySecret, ResumptionPsk,
         ResumptionSecret, Transcript, UnofferedPskError, ZeroRttSendTrafficSecret,
     },
     vector::LengthOutOfRangeError,
@@ -262,8 +277,21 @@ pub trait ClientHandshakeSteps: Sized {
     /// The state after the first ClientHello is written.
     type ClientHelloWrittenState;
 
+    /// The state after a HelloRetryRequest is read.
+    type HelloRetryRequestReadState;
+
+    /// The state after the second ClientHello is written following a
+    /// HelloRetryRequest.
+    type RetriedClientHelloWrittenState;
+
     /// The state after the ServerHello is read.
     type ServerHelloReadState;
+
+    /// The state after EncryptedExtensions is read.
+    type EncryptedExtensionsReadState;
+
+    /// The state after the server's Finished is verified.
+    type ServerFinishedReadState;
 
     /// The state after the client's Finished is written.
     type ClientHandshakeCompletedState;
@@ -279,34 +307,79 @@ pub trait ClientHandshakeSteps: Sized {
         host: &mut impl LentAccess<Family = W>,
     ) -> Result<(Option<EarlyDataOffered>, Self::ClientHelloWrittenState), StepError<Self, W>>;
 
-    /// Reads the ServerHello, after a HelloRetryRequest and a second
-    /// ClientHello when the server sends one.
+    /// Reads the ServerHello or HelloRetryRequest at Initial.
     ///
     /// # Errors
     ///
     /// As [`HandshakeError`] describes.
+    #[allow(clippy::type_complexity)]
     async fn read_server_hello<W: ClientHandshakeCapability>(
         state: Self::ClientHelloWrittenState,
         host: &mut impl LentAccess<Family = W>,
+    ) -> Result<
+        ServerHelloReadOutcome<Self::HelloRetryRequestReadState, Self::ServerHelloReadState>,
+        StepError<Self, W>,
+    >;
+
+    /// Writes the second ClientHello in response to a HelloRetryRequest.
+    ///
+    /// # Errors
+    ///
+    /// As [`HandshakeError`] describes.
+    async fn write_retry_client_hello<W: ClientHandshakeCapability>(
+        state: Self::HelloRetryRequestReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<Self::RetriedClientHelloWrittenState, StepError<Self, W>>;
+
+    /// Reads the ServerHello sent in response to the second ClientHello.
+    ///
+    /// # Errors
+    ///
+    /// As [`HandshakeError`] describes.
+    async fn read_retried_server_hello<W: ClientHandshakeCapability>(
+        state: Self::RetriedClientHelloWrittenState,
+        host: &mut impl LentAccess<Family = W>,
     ) -> Result<(ServerHelloRead, Self::ServerHelloReadState), StepError<Self, W>>;
 
-    /// Moves both streams to Handshake, authenticates the server, verifies
-    /// its Finished and writes the client's.
+    /// Moves both streams to Handshake, reads EncryptedExtensions, checks the
+    /// application protocol and 0-RTT outcome, and passes the server's
+    /// transport parameters to the connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`HandshakeError`] describes.
+    async fn read_encrypted_extensions<W: ClientHandshakeCapability>(
+        state: Self::ServerHelloReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<(EncryptedExtensionsRead, Self::EncryptedExtensionsReadState), StepError<Self, W>>;
+
+    /// Authenticates the server and verifies its Finished message, yielding
+    /// the 1-RTT traffic secrets, exporter and server identity.
     ///
     /// # Errors
     ///
     /// As [`HandshakeError`] describes.
     #[allow(clippy::type_complexity)]
     async fn read_server_finished<W: ClientHandshakeCapability>(
-        state: Self::ServerHelloReadState,
+        state: Self::EncryptedExtensionsReadState,
         host: &mut impl LentAccess<Family = W>,
     ) -> Result<
         (
-            ClientHandshakeCompleted<Self::Crypto>,
-            Self::ClientHandshakeCompletedState,
+            ServerFinishedRead<Self::Crypto>,
+            Self::ServerFinishedReadState,
         ),
         StepError<Self, W>,
     >;
+
+    /// Writes an empty Certificate if requested and the client's Finished.
+    ///
+    /// # Errors
+    ///
+    /// As [`HandshakeError`] describes.
+    async fn write_client_finished<W: ClientHandshakeCapability>(
+        state: Self::ServerFinishedReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<Self::ClientHandshakeCompletedState, StepError<Self, W>>;
 
     /// Moves both streams to 1-RTT and keeps the tickets the server sends;
     /// it ends only when it fails.
@@ -340,7 +413,30 @@ pub struct EarlyDataOffered {
     pub application_protocol: Option<ProtocolName<Bytes>>,
 }
 
-/// What [`ClientHandshakeSteps::read_server_hello`] returns: the Handshake
+/// What [`ClientHandshakeSteps::read_server_hello`] returns when the
+/// server sends a HelloRetryRequest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelloRetryRequestRead {
+    /// The cipher suite the server selected.
+    pub cipher_suite: CipherSuite,
+    /// The key exchange group the server asked for, if any.
+    pub key_share_group: Option<NamedGroup>,
+    /// Whether the HelloRetryRequest carried a cookie.
+    pub has_cookie: bool,
+}
+
+/// What [`ClientHandshakeSteps::read_server_hello`] read: either a
+/// HelloRetryRequest (which rejects any offered 0-RTT, RFC 9001 §4.6.2,
+/// §5.6) or the ServerHello itself.
+pub enum ServerHelloReadOutcome<R, S> {
+    /// The server sent a HelloRetryRequest.
+    HelloRetryRequest(HelloRetryRequestRead, R),
+    /// The server sent a ServerHello with Handshake traffic secrets.
+    ServerHello(ServerHelloRead, S),
+}
+
+/// What [`ClientHandshakeSteps::read_server_hello`] or
+/// [`ClientHandshakeSteps::read_retried_server_hello`] returns: the Handshake
 /// traffic secrets.
 #[doc(alias = "HandshakeTrafficSecrets")]
 pub struct ServerHelloRead {
@@ -350,22 +446,25 @@ pub struct ServerHelloRead {
     pub secrets: HandshakeTrafficSecrets,
 }
 
-/// What [`ClientHandshakeSteps::read_server_finished`] returns: the
-/// server's Finished is verified and the client's written, and the
-/// handshake is complete.
-///
-/// `C` is the backend.
-pub struct ClientHandshakeCompleted<C: TlsCrypto> {
-    /// The 1-RTT secrets.
-    pub secrets: OneRttTrafficSecrets,
-    /// The exporter of the connection.
-    pub exporter: Exporter<C>,
-    /// Who the server is.
-    pub identity: ServerIdentity,
-    /// The application protocol the server selected.
+/// What [`ClientHandshakeSteps::read_encrypted_extensions`] returns:
+/// the negotiated application protocol and the 0-RTT outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptedExtensionsRead {
+    /// The application protocol the server selected, if any.
     pub application_protocol: Option<ProtocolName<Bytes>>,
-    /// What became of 0-RTT.
+    /// Whether offered 0-RTT was accepted or rejected (RFC 9001 §4.6.2, §5.6).
     pub early_data: EarlyDataOutcome,
+}
+
+/// What [`ClientHandshakeSteps::read_server_finished`] returns: the
+/// 1-RTT traffic secrets, exporter and authenticated server identity.
+pub struct ServerFinishedRead<C: TlsCrypto> {
+    /// The 1-RTT traffic secrets.
+    pub secrets: OneRttTrafficSecrets,
+    /// The connection's exporter.
+    pub exporter: Exporter<C>,
+    /// How the server authenticated and its public key.
+    pub identity: ServerIdentity,
 }
 
 /// A step of a client's handshake as an operation: see
@@ -405,6 +504,49 @@ pub async fn read_server_hello_step<W, E>(
     host: &mut impl LentAccess<Family = W>,
     state: <E as ClientHandshakeSteps>::ClientHelloWrittenState,
 ) -> Result<
+    ServerHelloReadOutcome<
+        <E as ClientHandshakeSteps>::HelloRetryRequestReadState,
+        <E as ClientHandshakeSteps>::ServerHelloReadState,
+    >,
+    StepError<E, W>,
+>
+where
+    E: ClientHandshakeSteps,
+    W: ClientHandshakeCapability,
+{
+    E::read_server_hello(state, host).await
+}
+
+/// A step of a client's handshake as an operation: see
+/// [`ClientHandshakeSteps::write_retry_client_hello`].
+///
+/// # Errors
+///
+/// As the step's.
+#[call]
+pub async fn write_retry_client_hello_step<W, E>(
+    host: &mut impl LentAccess<Family = W>,
+    state: <E as ClientHandshakeSteps>::HelloRetryRequestReadState,
+) -> Result<<E as ClientHandshakeSteps>::RetriedClientHelloWrittenState, StepError<E, W>>
+where
+    E: ClientHandshakeSteps,
+    W: ClientHandshakeCapability,
+{
+    E::write_retry_client_hello(state, host).await
+}
+
+/// A step of a client's handshake as an operation: see
+/// [`ClientHandshakeSteps::read_retried_server_hello`].
+///
+/// # Errors
+///
+/// As the step's.
+#[call]
+#[allow(clippy::type_complexity)]
+pub async fn read_retried_server_hello_step<W, E>(
+    host: &mut impl LentAccess<Family = W>,
+    state: <E as ClientHandshakeSteps>::RetriedClientHelloWrittenState,
+) -> Result<
     (
         ServerHelloRead,
         <E as ClientHandshakeSteps>::ServerHelloReadState,
@@ -415,7 +557,32 @@ where
     E: ClientHandshakeSteps,
     W: ClientHandshakeCapability,
 {
-    E::read_server_hello(state, host).await
+    E::read_retried_server_hello(state, host).await
+}
+
+/// A step of a client's handshake as an operation: see
+/// [`ClientHandshakeSteps::read_encrypted_extensions`].
+///
+/// # Errors
+///
+/// As the step's.
+#[call]
+#[allow(clippy::type_complexity)]
+pub async fn read_encrypted_extensions_step<W, E>(
+    host: &mut impl LentAccess<Family = W>,
+    state: <E as ClientHandshakeSteps>::ServerHelloReadState,
+) -> Result<
+    (
+        EncryptedExtensionsRead,
+        <E as ClientHandshakeSteps>::EncryptedExtensionsReadState,
+    ),
+    StepError<E, W>,
+>
+where
+    E: ClientHandshakeSteps,
+    W: ClientHandshakeCapability,
+{
+    E::read_encrypted_extensions(state, host).await
 }
 
 /// A step of a client's handshake as an operation: see
@@ -428,11 +595,11 @@ where
 #[allow(clippy::type_complexity)]
 pub async fn read_server_finished_step<W, E>(
     host: &mut impl LentAccess<Family = W>,
-    state: <E as ClientHandshakeSteps>::ServerHelloReadState,
+    state: <E as ClientHandshakeSteps>::EncryptedExtensionsReadState,
 ) -> Result<
     (
-        ClientHandshakeCompleted<<E as ClientHandshakeSteps>::Crypto>,
-        <E as ClientHandshakeSteps>::ClientHandshakeCompletedState,
+        ServerFinishedRead<<E as ClientHandshakeSteps>::Crypto>,
+        <E as ClientHandshakeSteps>::ServerFinishedReadState,
     ),
     StepError<E, W>,
 >
@@ -441,6 +608,24 @@ where
     W: ClientHandshakeCapability,
 {
     E::read_server_finished(state, host).await
+}
+
+/// A step of a client's handshake as an operation: see
+/// [`ClientHandshakeSteps::write_client_finished`].
+///
+/// # Errors
+///
+/// As the step's.
+#[call]
+pub async fn write_client_finished_step<W, E>(
+    host: &mut impl LentAccess<Family = W>,
+    state: <E as ClientHandshakeSteps>::ServerFinishedReadState,
+) -> Result<<E as ClientHandshakeSteps>::ClientHandshakeCompletedState, StepError<E, W>>
+where
+    E: ClientHandshakeSteps,
+    W: ClientHandshakeCapability,
+{
+    E::write_client_finished(state, host).await
 }
 
 /// A step of a client's handshake as an operation: see
@@ -1048,24 +1233,150 @@ enum HelloChain<C: TlsCrypto> {
     Plain(Transcript<Client, C>),
 }
 
-/// The ClientHello sent, as the ServerHello finds it.
-enum Sent<C: TlsCrypto> {
-    /// The first ClientHello, whose transcript waits for the suite's hash.
+/// How the client's transcript/early-secret chain feeds into finishing
+/// `ServerHello` processing.
+enum ServerHelloChain<'a, B: TlsCrypto> {
+    /// From the first ClientHello.
     First {
-        /// Its encoding.
+        backend: &'a B,
         hello: Bytes,
-        /// The Early Secret of the ticket's PSK, over the hello with the
-        /// ticket's hash.
-        psk: Option<PskEarlySecret<Client, C>>,
+        psk: Option<PskEarlySecret<Client, B>>,
     },
-    /// The second ClientHello, with the hash of the HelloRetryRequest's
-    /// suite.
-    Second {
-        /// The suite the HelloRetryRequest selected.
-        suite: CipherSuite,
-        /// The transcript with the hello, or the Early Secret of the PSK.
-        chain: HelloChain<C>,
-    },
+    /// From the second ClientHello after a HelloRetryRequest.
+    Second(HelloChain<B>),
+}
+
+/// Shared `ServerHello` validation and Handshake traffic-secret derivation
+/// for both `read_server_hello` and `read_retried_server_hello`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn finish_read_server_hello<B, K, V, P, Z, A, G, W>(
+    server_hello: crate::message::server_hello::ServerHello<Bytes>,
+    encoded_server_hello: Bytes,
+    tickets: K,
+    verifier: V,
+    certificates: P,
+    clock: Z,
+    key_log: G,
+    random: HelloRandom,
+    target: ServerTarget,
+    application_protocols: Option<ProtocolNameList<Bytes>>,
+    limits: MessageLimits,
+    offer: Offer<B>,
+    ticket: Option<OfferedTicket<B>>,
+    mut exchanges: Vec<<B as KeyExchange>::Started>,
+    offered_extensions: BTreeSet<ExtensionType>,
+    expected_retry_suite: Option<CipherSuite>,
+    early: EarlyOffer,
+    chain_source: ServerHelloChain<'_, B>,
+    retried_group: Option<(A, Supported<B, NamedGroup>)>,
+) -> Result<(ServerHelloRead, ServerHelloReadState<B, K, V, P, Z, A, G>), Failed<V::Error, W>>
+where
+    B: TlsCrypto + Clone,
+    V: CertificateVerifier,
+    V::Error: CallsForAlert,
+    G: KeyLog,
+    W: ClientHandshakeCapability,
+{
+    check_version::<V::Error, W>(server_hello.supported_versions())?;
+    check_extensions::<V::Error, W>(
+        server_hello
+            .extensions()
+            .iter()
+            .map(BlockEntry::extension_type),
+        &offered_extensions,
+        None,
+    )?;
+    if server_hello.legacy_session_id_echo() != &LegacySessionId::EMPTY {
+        return Err(alert(ClientAlertError::SessionIdEcho));
+    }
+    let suite = offered_suite::<_, V::Error, W>(&offer, server_hello.cipher_suite())?;
+    if let Some(retried) = expected_retry_suite
+        && retried != suite.suite()
+    {
+        return Err(alert(ClientAlertError::RetrySuite {
+            suite: suite.suite(),
+        }));
+    }
+    let server_share = server_hello
+        .key_share()
+        .ok_or(alert(ClientAlertError::MissingServerShare))?;
+    let position = exchanges
+        .iter()
+        .position(|exchange| exchange.group() == server_share.group())
+        .ok_or(alert(ClientAlertError::UnsharedGroup {
+            group: server_share.group(),
+        }))?;
+    let shared = exchanges
+        .swap_remove(position)
+        .complete(server_share.key_exchange().as_ref())
+        .map_err(|source| alert(ClientAlertError::KeyExchange { source }))?;
+    drop(exchanges);
+    let selected_psk = server_hello.pre_shared_key();
+    let psk_error = |source| alert(ClientAlertError::Psk { source });
+    let (handshake, secrets) = match chain_source {
+        ServerHelloChain::First {
+            backend,
+            hello,
+            psk,
+        } => match psk {
+            Some(early)
+                if ticket.as_ref().map(|offered| offered.hash.algorithm())
+                    == Some(suite.hash().algorithm()) =>
+            {
+                early.server_hello(shared, &encoded_server_hello, selected_psk)
+            }
+            Some(_) if selected_psk.is_some() => return Err(alert(ClientAlertError::PskHash)),
+            _ => Transcript::<Client, B>::new(backend, suite.hash())
+                .add(&hello)
+                .early_secret()
+                .server_hello(shared, &encoded_server_hello, selected_psk),
+        },
+        ServerHelloChain::Second(chain) => match chain {
+            HelloChain::Psk(early) => {
+                early.server_hello(shared, &encoded_server_hello, selected_psk)
+            }
+            HelloChain::Plain(transcript) => {
+                transcript
+                    .early_secret()
+                    .server_hello(shared, &encoded_server_hello, selected_psk)
+            }
+        },
+    }
+    .map_err(psk_error)?;
+    key_log.log(
+        KeyLogLabel::ClientHandshakeTrafficSecret,
+        &random,
+        secrets.send.as_bytes(),
+    );
+    key_log.log(
+        KeyLogLabel::ServerHandshakeTrafficSecret,
+        &random,
+        secrets.receive.as_bytes(),
+    );
+    let read = ServerHelloRead {
+        aead: suite.aead(),
+        secrets,
+    };
+    let state = ServerHelloReadState {
+        tickets,
+        verifier,
+        certificates,
+        clock,
+        key_log,
+        random,
+        target,
+        application_protocols,
+        limits,
+        offer,
+        ticket,
+        suite,
+        selected_psk,
+        early,
+        offered_extensions,
+        retried_group,
+        handshake,
+    };
+    Ok((read, state))
 }
 
 /// The start state of a client's handshake: the backend, the client's
@@ -1122,7 +1433,7 @@ impl<B, F, K, V, P, Z, G> ClientHandshake<B, F, K, V, P, Z, G> {
 }
 
 /// The state of a client's handshake after its first ClientHello is
-/// written: what a second ClientHello and reading the ServerHello need.
+/// written: what reading the ServerHello or HelloRetryRequest needs.
 ///
 /// `A` is the attempt of the offering and `G` the key log.
 pub struct ClientHelloWrittenState<B: TlsCrypto, K, V, P, Z, A, G> {
@@ -1136,18 +1447,69 @@ pub struct ClientHelloWrittenState<B: TlsCrypto, K, V, P, Z, A, G> {
     application_protocols: Option<ProtocolNameList<Bytes>>,
     limits: MessageLimits,
     offer: Offer<B>,
-    attempt: Option<A>,
+    attempt: A,
     ticket: Option<OfferedTicket<B>>,
     exchanges: Vec<<B as KeyExchange>::Started>,
     transport_parameters: OpaqueData<Bytes>,
     random: HelloRandom,
-    sent: Sent<B>,
+    first_hello: Bytes,
+    psk: Option<PskEarlySecret<Client, B>>,
     offered_extensions: BTreeSet<ExtensionType>,
     early_offered: bool,
 }
 
+/// The state of a client's handshake after a HelloRetryRequest is read: what
+/// writing the second ClientHello needs.
+///
+/// `A` is the attempt of the offering and `G` the key log.
+pub struct HelloRetryRequestReadState<B: TlsCrypto, K, V, P, Z, A, G> {
+    backend: B,
+    tickets: K,
+    verifier: V,
+    certificates: P,
+    clock: Z,
+    key_log: G,
+    target: ServerTarget,
+    application_protocols: Option<ProtocolNameList<Bytes>>,
+    limits: MessageLimits,
+    offer: Offer<B>,
+    ticket: Option<OfferedTicket<B>>,
+    exchanges: Vec<<B as KeyExchange>::Started>,
+    transport_parameters: OpaqueData<Bytes>,
+    random: HelloRandom,
+    suite: SupportedSuite<B>,
+    cookie: Option<Cookie<Bytes>>,
+    retried_group: Option<(A, Supported<B, NamedGroup>)>,
+    transcript: Transcript<Client, B>,
+    early_offered: bool,
+}
+
+/// The state of a client's handshake after the second ClientHello is written:
+/// what reading the retried ServerHello needs.
+///
+/// `A` is the attempt of the offering and `G` the key log.
+pub struct RetriedClientHelloWrittenState<B: TlsCrypto, K, V, P, Z, A, G> {
+    tickets: K,
+    verifier: V,
+    certificates: P,
+    clock: Z,
+    key_log: G,
+    random: HelloRandom,
+    target: ServerTarget,
+    application_protocols: Option<ProtocolNameList<Bytes>>,
+    limits: MessageLimits,
+    offer: Offer<B>,
+    ticket: Option<OfferedTicket<B>>,
+    exchanges: Vec<<B as KeyExchange>::Started>,
+    offered_extensions: BTreeSet<ExtensionType>,
+    retry_suite: CipherSuite,
+    chain: HelloChain<B>,
+    retried_group: Option<(A, Supported<B, NamedGroup>)>,
+    early_offered: bool,
+}
+
 /// The state of a client's handshake after the ServerHello is read: what
-/// authenticating the server and the Finished messages need.
+/// reading EncryptedExtensions needs.
 ///
 /// `A` is the attempt of the offering and `G` the key log.
 pub struct ServerHelloReadState<B: TlsCrypto, K, V, P, Z, A, G> {
@@ -1168,6 +1530,45 @@ pub struct ServerHelloReadState<B: TlsCrypto, K, V, P, Z, A, G> {
     offered_extensions: BTreeSet<ExtensionType>,
     retried_group: Option<(A, Supported<B, NamedGroup>)>,
     handshake: HandshakeSecret<Client, B>,
+}
+
+/// The state of a client's handshake after EncryptedExtensions is read: what
+/// authenticating the server and verifying its Finished need.
+///
+/// `A` is the attempt of the offering and `G` the key log.
+pub struct EncryptedExtensionsReadState<B: TlsCrypto, K, V, P, Z, A, G> {
+    tickets: K,
+    verifier: V,
+    certificates: P,
+    clock: Z,
+    key_log: G,
+    random: HelloRandom,
+    target: ServerTarget,
+    limits: MessageLimits,
+    offer: Offer<B>,
+    ticket: Option<OfferedTicket<B>>,
+    suite: SupportedSuite<B>,
+    offered_extensions: BTreeSet<ExtensionType>,
+    retried_group: Option<(A, Supported<B, NamedGroup>)>,
+    handshake: HandshakeSecret<Client, B>,
+    selected_protocol: Option<ProtocolName<Bytes>>,
+    peer_parameters: Bytes,
+}
+
+/// The state of a client's handshake after the server's Finished is verified:
+/// what writing the client's Finished needs.
+pub struct ServerFinishedReadState<B: TlsCrypto, K, Z> {
+    tickets: K,
+    clock: Z,
+    target: ServerTarget,
+    limits: MessageLimits,
+    suite: SupportedSuite<B>,
+    selected_protocol: Option<ProtocolName<Bytes>>,
+    peer_parameters: Bytes,
+    ticket_identity: SubjectPublicKey,
+    authenticated_at: time::UtcDateTime,
+    requested: Option<Bytes>,
+    master: MainSecret<Client, B>,
 }
 
 /// Whether the ClientHello the server answered offers 0-RTT.
@@ -1212,7 +1613,12 @@ where
     type Crypto = B;
     type AlertError = ClientAlertError<V::Error>;
     type ClientHelloWrittenState = ClientHelloWrittenState<B, K, V, P, Z, F::Attempt, G>;
+    type HelloRetryRequestReadState = HelloRetryRequestReadState<B, K, V, P, Z, F::Attempt, G>;
+    type RetriedClientHelloWrittenState =
+        RetriedClientHelloWrittenState<B, K, V, P, Z, F::Attempt, G>;
     type ServerHelloReadState = ServerHelloReadState<B, K, V, P, Z, F::Attempt, G>;
+    type EncryptedExtensionsReadState = EncryptedExtensionsReadState<B, K, V, P, Z, F::Attempt, G>;
+    type ServerFinishedReadState = ServerFinishedReadState<B, K, Z>;
     type ClientHandshakeCompletedState = ClientHandshakeCompletedState<B, K, Z>;
 
     async fn write_client_hello<W: ClientHandshakeCapability>(
@@ -1347,12 +1753,13 @@ where
             application_protocols,
             limits,
             offer,
-            attempt: Some(attempt),
+            attempt,
             ticket,
             exchanges,
             transport_parameters,
             random,
-            sent: Sent::First { hello: first, psk },
+            first_hello: first,
+            psk,
             offered_extensions,
             early_offered: offered.is_some(),
         };
@@ -1362,7 +1769,10 @@ where
     async fn read_server_hello<W: ClientHandshakeCapability>(
         state: Self::ClientHelloWrittenState,
         host: &mut impl LentAccess<Family = W>,
-    ) -> Result<(ServerHelloRead, Self::ServerHelloReadState), StepError<Self, W>> {
+    ) -> Result<
+        ServerHelloReadOutcome<Self::HelloRetryRequestReadState, Self::ServerHelloReadState>,
+        StepError<Self, W>,
+    > {
         let ClientHelloWrittenState {
             backend,
             tickets,
@@ -1374,185 +1784,185 @@ where
             application_protocols,
             limits,
             offer,
-            mut attempt,
+            attempt,
             ticket,
             mut exchanges,
             transport_parameters,
             random,
-            mut sent,
-            mut offered_extensions,
+            first_hello,
+            psk,
+            offered_extensions,
             early_offered,
         } = state;
-        let mut retried_group = None;
-        let (server_hello, encoded_server_hello) = loop {
-            let message =
-                read_message::<W, _>(host, limits, None, &[ReceivedMessageType::ServerHello])
-                    .await?;
-            let reply = read_server_hello_message(&mut message.encoded().clone())
-                .map_err(|source| alert(ClientAlertError::ServerHello { source }))?;
-            let retry = match reply {
-                ServerHelloMessage::ServerHello(server_hello) => {
-                    break (server_hello, message.into_encoded());
-                }
-                ServerHelloMessage::HelloRetryRequest(retry) => retry,
-            };
-            let Sent::First { hello: first, .. } = &sent else {
-                return Err(alert(ClientAlertError::SecondRetry));
-            };
-            check_version::<V::Error, W>(retry.extensions().iter().find_map(|extension| {
-                match extension {
-                    HelloRetryRequestExtension::SupportedVersions(version) => Some(*version),
-                    _ => None,
-                }
-            }))?;
-            check_extensions::<V::Error, W>(
-                retry.extensions().iter().map(BlockEntry::extension_type),
-                &offered_extensions,
-                Some(ExtensionType::COOKIE),
-            )?;
-            if retry.legacy_session_id_echo() != &LegacySessionId::EMPTY {
-                return Err(alert(ClientAlertError::SessionIdEcho));
+        let message =
+            read_message::<W, _>(host, limits, None, &[ReceivedMessageType::ServerHello]).await?;
+        let reply = read_server_hello_message(&mut message.encoded().clone())
+            .map_err(|source| alert(ClientAlertError::ServerHello { source }))?;
+        match reply {
+            ServerHelloMessage::ServerHello(server_hello) => {
+                drop(attempt);
+                let early = if early_offered {
+                    EarlyOffer::Offered
+                } else {
+                    EarlyOffer::NotOffered
+                };
+                let (read, state) = finish_read_server_hello::<B, K, V, P, Z, F::Attempt, G, W>(
+                    server_hello,
+                    message.into_encoded(),
+                    tickets,
+                    verifier,
+                    certificates,
+                    clock,
+                    key_log,
+                    random,
+                    target,
+                    application_protocols,
+                    limits,
+                    offer,
+                    ticket,
+                    exchanges,
+                    offered_extensions,
+                    None,
+                    early,
+                    ServerHelloChain::First {
+                        backend: &backend,
+                        hello: first_hello,
+                        psk,
+                    },
+                    None,
+                )?;
+                Ok(ServerHelloReadOutcome::ServerHello(read, state))
             }
-            let suite = offered_suite::<_, V::Error, W>(&offer, retry.cipher_suite())?;
-            let cookie = retry.cookie();
-            match retry.key_share() {
-                Some(group) => {
-                    let supported = offer
-                        .groups()
-                        .iter()
-                        .find(|offered| offered.algorithm() == group)
-                        .copied()
-                        .filter(|offered| !offer.key_share_groups().contains(offered))
-                        .ok_or(alert(ClientAlertError::RetryGroup { group }))?;
-                    retried_group = attempt.take().map(|attempt| (attempt, supported));
-                    exchanges = vec![
-                        KeyExchange::start(&backend, supported)
-                            .map_err(|source| alert(ClientAlertError::KeyGeneration { source }))?,
-                    ];
+            ServerHelloMessage::HelloRetryRequest(retry) => {
+                drop(psk);
+                check_version::<V::Error, W>(retry.extensions().iter().find_map(|extension| {
+                    match extension {
+                        HelloRetryRequestExtension::SupportedVersions(version) => Some(*version),
+                        _ => None,
+                    }
+                }))?;
+                check_extensions::<V::Error, W>(
+                    retry.extensions().iter().map(BlockEntry::extension_type),
+                    &offered_extensions,
+                    Some(ExtensionType::COOKIE),
+                )?;
+                if retry.legacy_session_id_echo() != &LegacySessionId::EMPTY {
+                    return Err(alert(ClientAlertError::SessionIdEcho));
                 }
-                None if cookie.is_none() => {
-                    return Err(alert(ClientAlertError::RetryWithoutChange));
-                }
-                None => {}
-            }
-            let transcript = Transcript::<Client, B>::new(&backend, suite.hash())
-                .add(first)
-                .retry(message.encoded());
-            let ticket = ticket
-                .as_ref()
-                .filter(|offered| offered.hash.algorithm() == suite.hash().algorithm());
-            let parts = HelloParts {
-                target: &target,
-                offer: &offer,
-                transport_parameters: &transport_parameters,
-                application_protocols: application_protocols.as_ref(),
-                random,
-            };
-            let hello = parts
-                .hello(
-                    &exchanges,
+                let suite = offered_suite::<_, V::Error, W>(&offer, retry.cipher_suite())?;
+                let cookie = retry.cookie().map(|cookie| {
+                    // invariant: `cookie` was validated when `HelloRetryRequest` was decoded.
+                    Cookie::new(Bytes::copy_from_slice(cookie.cookie())).expect("a valid cookie")
+                });
+                let key_share_group = retry.key_share();
+                let retried_group = match key_share_group {
+                    Some(group) => {
+                        let supported = offer
+                            .groups()
+                            .iter()
+                            .find(|offered| offered.algorithm() == group)
+                            .copied()
+                            .filter(|offered| !offer.key_share_groups().contains(offered))
+                            .ok_or(alert(ClientAlertError::RetryGroup { group }))?;
+                        exchanges.clear();
+                        Some((attempt, supported))
+                    }
+                    None if cookie.is_none() => {
+                        return Err(alert(ClientAlertError::RetryWithoutChange));
+                    }
+                    None => None,
+                };
+                let transcript = Transcript::<Client, B>::new(&backend, suite.hash())
+                    .add(&first_hello)
+                    .retry(message.encoded());
+                let read = HelloRetryRequestRead {
+                    cipher_suite: suite.suite(),
+                    key_share_group,
+                    has_cookie: cookie.is_some(),
+                };
+                let state = HelloRetryRequestReadState {
+                    backend,
+                    tickets,
+                    verifier,
+                    certificates,
+                    clock,
+                    key_log,
+                    target,
+                    application_protocols,
+                    limits,
+                    offer,
+                    ticket,
+                    exchanges,
+                    transport_parameters,
+                    random,
+                    suite,
                     cookie,
-                    false,
-                    ticket.map(|offered| {
-                        (
-                            &offered.ticket,
-                            offered.hash.algorithm(),
-                            ticket_age(offered, &clock),
-                        )
-                    }),
-                )
-                .map_err(alert)?;
-            offered_extensions = client_hello_extensions(&hello);
-            let (second, chain) = bind(&hello, transcript, ticket);
-            write_message::<W, _>(host, &second).await?;
-            sent = Sent::Second {
-                suite: suite.suite(),
-                chain,
-            };
-        };
-        drop(attempt);
-        check_version::<V::Error, W>(server_hello.supported_versions())?;
-        check_extensions::<V::Error, W>(
-            server_hello
-                .extensions()
-                .iter()
-                .map(BlockEntry::extension_type),
-            &offered_extensions,
-            None,
-        )?;
-        if server_hello.legacy_session_id_echo() != &LegacySessionId::EMPTY {
-            return Err(alert(ClientAlertError::SessionIdEcho));
+                    retried_group,
+                    transcript,
+                    early_offered,
+                };
+                Ok(ServerHelloReadOutcome::HelloRetryRequest(read, state))
+            }
         }
-        let suite = offered_suite::<_, V::Error, W>(&offer, server_hello.cipher_suite())?;
-        if let Sent::Second { suite: retried, .. } = &sent
-            && *retried != suite.suite()
-        {
-            return Err(alert(ClientAlertError::RetrySuite {
-                suite: suite.suite(),
-            }));
+    }
+
+    async fn write_retry_client_hello<W: ClientHandshakeCapability>(
+        state: Self::HelloRetryRequestReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<Self::RetriedClientHelloWrittenState, StepError<Self, W>> {
+        let HelloRetryRequestReadState {
+            backend,
+            tickets,
+            verifier,
+            certificates,
+            clock,
+            key_log,
+            target,
+            application_protocols,
+            limits,
+            offer,
+            ticket,
+            mut exchanges,
+            transport_parameters,
+            random,
+            suite,
+            cookie,
+            retried_group,
+            transcript,
+            early_offered,
+        } = state;
+        if let Some((_, supported)) = &retried_group {
+            exchanges = vec![
+                KeyExchange::start(&backend, *supported)
+                    .map_err(|source| alert(ClientAlertError::KeyGeneration { source }))?,
+            ];
         }
-        let server_share = server_hello
-            .key_share()
-            .ok_or(alert(ClientAlertError::MissingServerShare))?;
-        let position = exchanges
-            .iter()
-            .position(|exchange| exchange.group() == server_share.group())
-            .ok_or(alert(ClientAlertError::UnsharedGroup {
-                group: server_share.group(),
-            }))?;
-        let shared = exchanges
-            .swap_remove(position)
-            .complete(server_share.key_exchange().as_ref())
-            .map_err(|source| alert(ClientAlertError::KeyExchange { source }))?;
-        drop(exchanges);
-        let selected_psk = server_hello.pre_shared_key();
-        let early = match (early_offered, &sent) {
-            (false, _) => EarlyOffer::NotOffered,
-            (true, Sent::First { .. }) => EarlyOffer::Offered,
-            (true, Sent::Second { .. }) => EarlyOffer::Withdrawn,
+        let ticket = ticket.filter(|offered| offered.hash.algorithm() == suite.hash().algorithm());
+        let parts = HelloParts {
+            target: &target,
+            offer: &offer,
+            transport_parameters: &transport_parameters,
+            application_protocols: application_protocols.as_ref(),
+            random,
         };
-        let psk_error = |source| alert(ClientAlertError::Psk { source });
-        let (handshake, secrets) = match sent {
-            Sent::First { hello, psk } => match psk {
-                Some(early)
-                    if ticket.as_ref().map(|offered| offered.hash.algorithm())
-                        == Some(suite.hash().algorithm()) =>
-                {
-                    early.server_hello(shared, &encoded_server_hello, selected_psk)
-                }
-                Some(_) if selected_psk.is_some() => return Err(alert(ClientAlertError::PskHash)),
-                _ => Transcript::<Client, B>::new(&backend, suite.hash())
-                    .add(&hello)
-                    .early_secret()
-                    .server_hello(shared, &encoded_server_hello, selected_psk),
-            },
-            Sent::Second { chain, .. } => match chain {
-                HelloChain::Psk(early) => {
-                    early.server_hello(shared, &encoded_server_hello, selected_psk)
-                }
-                HelloChain::Plain(transcript) => transcript.early_secret().server_hello(
-                    shared,
-                    &encoded_server_hello,
-                    selected_psk,
-                ),
-            },
-        }
-        .map_err(psk_error)?;
-        key_log.log(
-            KeyLogLabel::ClientHandshakeTrafficSecret,
-            &random,
-            secrets.send.as_bytes(),
-        );
-        key_log.log(
-            KeyLogLabel::ServerHandshakeTrafficSecret,
-            &random,
-            secrets.receive.as_bytes(),
-        );
-        let read = ServerHelloRead {
-            aead: suite.aead(),
-            secrets,
-        };
-        let state = ServerHelloReadState {
+        let hello = parts
+            .hello(
+                &exchanges,
+                cookie.as_ref(),
+                false,
+                ticket.as_ref().map(|offered| {
+                    (
+                        &offered.ticket,
+                        offered.hash.algorithm(),
+                        ticket_age(offered, &clock),
+                    )
+                }),
+            )
+            .map_err(alert)?;
+        let offered_extensions = client_hello_extensions(&hello);
+        let (second, chain) = bind(&hello, transcript, ticket.as_ref());
+        write_message::<W, _>(host, &second).await?;
+        Ok(RetriedClientHelloWrittenState {
             tickets,
             verifier,
             certificates,
@@ -1564,26 +1974,81 @@ where
             limits,
             offer,
             ticket,
-            suite,
-            selected_psk,
-            early,
+            exchanges,
             offered_extensions,
+            retry_suite: suite.suite(),
+            chain,
             retried_group,
-            handshake,
-        };
-        Ok((read, state))
+            early_offered,
+        })
     }
 
-    async fn read_server_finished<W: ClientHandshakeCapability>(
+    async fn read_retried_server_hello<W: ClientHandshakeCapability>(
+        state: Self::RetriedClientHelloWrittenState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<(ServerHelloRead, Self::ServerHelloReadState), StepError<Self, W>> {
+        let RetriedClientHelloWrittenState {
+            tickets,
+            verifier,
+            certificates,
+            clock,
+            key_log,
+            random,
+            target,
+            application_protocols,
+            limits,
+            offer,
+            ticket,
+            exchanges,
+            offered_extensions,
+            retry_suite,
+            chain,
+            retried_group,
+            early_offered,
+        } = state;
+        let message =
+            read_message::<W, _>(host, limits, None, &[ReceivedMessageType::ServerHello]).await?;
+        let reply = read_server_hello_message(&mut message.encoded().clone())
+            .map_err(|source| alert(ClientAlertError::ServerHello { source }))?;
+        let server_hello = match reply {
+            ServerHelloMessage::ServerHello(server_hello) => server_hello,
+            ServerHelloMessage::HelloRetryRequest(_) => {
+                return Err(alert(ClientAlertError::SecondRetry));
+            }
+        };
+        let early = if early_offered {
+            EarlyOffer::Withdrawn
+        } else {
+            EarlyOffer::NotOffered
+        };
+        finish_read_server_hello::<B, K, V, P, Z, F::Attempt, G, W>(
+            server_hello,
+            message.into_encoded(),
+            tickets,
+            verifier,
+            certificates,
+            clock,
+            key_log,
+            random,
+            target,
+            application_protocols,
+            limits,
+            offer,
+            ticket,
+            exchanges,
+            offered_extensions,
+            Some(retry_suite),
+            early,
+            ServerHelloChain::Second(chain),
+            retried_group,
+        )
+    }
+
+    async fn read_encrypted_extensions<W: ClientHandshakeCapability>(
         state: Self::ServerHelloReadState,
         host: &mut impl LentAccess<Family = W>,
-    ) -> Result<
-        (
-            ClientHandshakeCompleted<B>,
-            Self::ClientHandshakeCompletedState,
-        ),
-        StepError<Self, W>,
-    > {
+    ) -> Result<(EncryptedExtensionsRead, Self::EncryptedExtensionsReadState), StepError<Self, W>>
+    {
         let ServerHelloReadState {
             tickets,
             verifier,
@@ -1624,17 +2089,22 @@ where
             &offered_extensions,
             None,
         )?;
-        let peer_parameters = extensions
-            .quic_transport_parameters()
-            .ok_or(alert(ClientAlertError::MissingTransportParameters))?
-            .clone();
+        let peer_parameters = Bytes::copy_from_slice(
+            extensions
+                .quic_transport_parameters()
+                .ok_or(alert(ClientAlertError::MissingTransportParameters))?,
+        );
         let selected_protocol =
             extensions
                 .extensions()
                 .iter()
                 .find_map(|extension| match extension {
                     EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(protocol) => {
-                        Some(protocol.clone())
+                        Some(
+                            // invariant: `protocol.name()` was already validated as a `ProtocolName`.
+                            ProtocolName::new(Bytes::copy_from_slice(protocol.name()))
+                                .expect("a valid protocol name"),
+                        )
                     }
                     _ => None,
                 });
@@ -1688,6 +2158,54 @@ where
         host.peer(&peer_parameters)
             .map_err(|error| HandshakeError::Transport { source: error })?;
         let handshake = handshake.add(message.encoded());
+        let read = EncryptedExtensionsRead {
+            application_protocol: selected_protocol.clone(),
+            early_data,
+        };
+        let state = EncryptedExtensionsReadState {
+            tickets,
+            verifier,
+            certificates,
+            clock,
+            key_log,
+            random,
+            target,
+            limits,
+            offer,
+            ticket,
+            suite,
+            offered_extensions,
+            retried_group,
+            handshake,
+            selected_protocol,
+            peer_parameters,
+        };
+        Ok((read, state))
+    }
+
+    async fn read_server_finished<W: ClientHandshakeCapability>(
+        state: Self::EncryptedExtensionsReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<(ServerFinishedRead<B>, Self::ServerFinishedReadState), StepError<Self, W>> {
+        let EncryptedExtensionsReadState {
+            tickets,
+            verifier,
+            certificates,
+            clock,
+            key_log,
+            random,
+            target,
+            limits,
+            offer,
+            ticket,
+            suite,
+            offered_extensions,
+            retried_group,
+            handshake,
+            selected_protocol,
+            peer_parameters,
+        } = state;
+        let hash = Some(suite.hash().algorithm());
 
         // The server authenticates, by certificate or by PSK.
         let (authenticated, identity, requested) = match handshake.authentication() {
@@ -1712,7 +2230,9 @@ where
                     if let Some(never) = certificates.select(&target, &request) {
                         match never {}
                     }
-                    requested = Some(request.certificate_request_context().clone());
+                    requested = Some(Bytes::copy_from_slice(
+                        request.certificate_request_context(),
+                    ));
                     authentication = authentication.add(message.encoded());
                     message = read_message::<W, _>(
                         host,
@@ -1780,10 +2300,10 @@ where
             }
         };
 
-        // The server's Finished, then the client's.
+        // The server's Finished.
         let message =
             read_message::<W, _>(host, limits, hash, &[ReceivedMessageType::Finished]).await?;
-        let (mut master, one_rtt) = authenticated
+        let (master, one_rtt) = authenticated
             .server_finished(&message)
             .map_err(|source| alert(ClientAlertError::Finished { source }))?;
         if let Some((attempt, supported)) = retried_group {
@@ -1804,6 +2324,53 @@ where
             &random,
             master.exporter_secret(),
         );
+        let exporter = master.exporter();
+        let (ticket_identity, authenticated_at) = match &identity {
+            ServerIdentity::Verified(key) => (key.clone(), clock.now()),
+            ServerIdentity::Resumed(key) => {
+                // invariant: `ServerIdentity::Resumed` comes from `ticket`.
+                let ticket = ticket.as_ref().expect("the ticket of the selected PSK");
+                (key.clone(), ticket.ticket.authenticated_at)
+            }
+        };
+        let read = ServerFinishedRead {
+            secrets: one_rtt,
+            exporter,
+            identity,
+        };
+        let state = ServerFinishedReadState {
+            tickets,
+            clock,
+            target,
+            limits,
+            suite,
+            selected_protocol,
+            peer_parameters,
+            ticket_identity,
+            authenticated_at,
+            requested,
+            master,
+        };
+        Ok((read, state))
+    }
+
+    async fn write_client_finished<W: ClientHandshakeCapability>(
+        state: Self::ServerFinishedReadState,
+        host: &mut impl LentAccess<Family = W>,
+    ) -> Result<Self::ClientHandshakeCompletedState, StepError<Self, W>> {
+        let ServerFinishedReadState {
+            tickets,
+            clock,
+            target,
+            limits,
+            suite,
+            selected_protocol,
+            peer_parameters,
+            ticket_identity,
+            authenticated_at,
+            requested,
+            mut master,
+        } = state;
         if let Some(context) = requested {
             let certificate = Certificate::new(context, CertificateList::X509(Vec::new()))
                 // invariant: a context read from a CertificateRequest fits.
@@ -1814,25 +2381,9 @@ where
             write_message::<W, _>(host, &encoded).await?;
             master = master.add(&encoded);
         }
-        let exporter = master.exporter();
         let (resumption, finished) = master.client_finished();
         write_message::<W, _>(host, finished.encoded()).await?;
-        let (ticket_identity, authenticated_at) = match &identity {
-            ServerIdentity::Verified(key) => (key.clone(), clock.now()),
-            ServerIdentity::Resumed(key) => {
-                // invariant: `ServerIdentity::Resumed` comes from `ticket`.
-                let ticket = ticket.as_ref().expect("the ticket of the selected PSK");
-                (key.clone(), ticket.ticket.authenticated_at)
-            }
-        };
-        let completed = ClientHandshakeCompleted {
-            secrets: one_rtt,
-            exporter,
-            identity,
-            application_protocol: selected_protocol.clone(),
-            early_data,
-        };
-        let state = ClientHandshakeCompletedState {
+        Ok(ClientHandshakeCompletedState {
             tickets,
             clock,
             target,
@@ -1843,8 +2394,7 @@ where
             ticket_identity,
             authenticated_at,
             resumption,
-        };
-        Ok((completed, state))
+        })
     }
 
     async fn read_tickets<W: ClientHandshakeCapability>(

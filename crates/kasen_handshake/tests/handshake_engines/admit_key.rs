@@ -594,7 +594,8 @@ fn client_hello_key_covers_only_authenticated_prefix_excluding_binders() {
         let mut step = pin!(LentCall::<ServerSide, _>::new(WriteServerHelloStep::new(
             server, first,
         )));
-        let Poll::Ready(ControlFlow::Break(Ok((written, _)))) = poll_server!(step, &mut wire)
+        let Poll::Ready(ControlFlow::Break(Ok(ServerHelloWriteOutcome::ServerHello(written, _)))) =
+            poll_server!(step, &mut wire)
         else {
             panic!("write_server_hello failed");
         };

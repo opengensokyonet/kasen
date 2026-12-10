@@ -396,7 +396,7 @@ fn hello_retry_request_with_cookie_is_allowed_and_completes() {
     assert!(matches!(run.server_end, Some(())));
     assert!(run.client_events.iter().any(|event| matches!(
         event,
-        ClientEvent::Completed(ClientHandshakeCompleted { .. })
+        ClientEvent::ServerFinishedRead(ServerFinishedRead { .. })
     )));
 }
 

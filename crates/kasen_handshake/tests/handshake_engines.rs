@@ -33,9 +33,9 @@ use kasen_handshake::{
     client::{
         ServerTarget,
         engine::{
-            ClientAlertError, ClientHandshake, ClientHandshakeCompleted, ClientHandshakeSettings,
-            EarlyDataOffered, EarlyDataOutcome, ServerHelloRead, ServerIdentity,
-            WriteClientHelloStep,
+            ClientAlertError, ClientHandshake, ClientHandshakeSettings, EarlyDataOffered,
+            EarlyDataOutcome, EncryptedExtensionsRead, ServerFinishedRead, ServerHelloRead,
+            ServerIdentity, WriteClientHelloStep,
         },
         identity::NoClientCertificate,
         offering::{Offering, PreferenceOffering},
@@ -50,8 +50,8 @@ use kasen_handshake::{
         choice::{GroupPreference, PreferenceTable},
         engine::{
             ReadFirstClientHello, RequiredExtension, ServerAlertError, ServerHandshake,
-            ServerHandshakeCompleted, ServerHandshakeSettings, ServerHelloWritten,
-            WriteServerHelloStep,
+            ServerHandshakeCompleted, ServerHandshakeSettings, ServerHelloWriteOutcome,
+            ServerHelloWritten, WriteServerHelloStep,
         },
         identity::CertifiedKey,
         layers::{AcceptedHello, HelloLayers, PassThroughLayers, PreopenedLayers},
@@ -500,15 +500,20 @@ fn agreed(server_events: &[ServerEvent], client_events: &[ClientEvent]) -> Agree
     else {
         panic!("the server did not complete")
     };
-    let Some(ClientEvent::Completed(ClientHandshakeCompleted {
-        secrets,
-        exporter: client_exporter,
-        identity,
+    let Some(ClientEvent::EncryptedExtensionsRead(EncryptedExtensionsRead {
         application_protocol,
         early_data,
     })) = client.next()
     else {
-        panic!("the client did not complete")
+        panic!("the client did not read EncryptedExtensions")
+    };
+    let Some(ClientEvent::ServerFinishedRead(ServerFinishedRead {
+        secrets,
+        exporter: client_exporter,
+        identity,
+    })) = client.next()
+    else {
+        panic!("the client did not read ServerFinished")
     };
     assert!(server.next().is_none() && client.next().is_none());
     assert_eq!(server_send.0.as_bytes(), secrets.receive.as_bytes());
@@ -629,9 +634,10 @@ fn a_step_runs_alone_as_an_operation() {
         first
     )));
     let mut side = pin!(Pin::new(&mut wire.server).view());
-    let Poll::Ready(ControlFlow::Break(Ok((written, _)))) = server
-        .as_mut()
-        .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
+    let Poll::Ready(ControlFlow::Break(Ok(ServerHelloWriteOutcome::ServerHello(written, _)))) =
+        server
+            .as_mut()
+            .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
     else {
         panic!("the ServerHello is not written")
     };
@@ -1474,6 +1480,8 @@ mod admit_key;
 mod certificate_context;
 #[path = "handshake_engines/early_data_parameters.rs"]
 mod early_data_parameters;
+#[path = "handshake_engines/handshake_steps.rs"]
+mod handshake_steps;
 #[path = "handshake_engines/layers_state.rs"]
 mod layers_state;
 #[path = "handshake_engines/post_handshake.rs"]
