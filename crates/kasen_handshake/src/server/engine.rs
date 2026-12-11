@@ -83,7 +83,7 @@ use crate::{
     crypto::TlsCrypto,
     engine::{
         CryptoInput, CryptoInputExt as _, CryptoLevel, CryptoOutput, CryptoOutputExt as _,
-        HandshakeError, LegacySessionIdError, encode, split_read, split_write,
+        HandshakeError, LegacySessionIdError, ResumptionScope, encode, split_read, split_write,
     },
     extension::{
         InvalidExtensionBlockError, OpaqueData,
@@ -159,6 +159,12 @@ pub trait ServerTransport<T>: ReceiverFamily {
     /// A failure, such as TRANSPORT_PARAMETER_ERROR.
     type Error;
 
+    /// Returns the [`ResumptionScope`] used by the current connection to open
+    /// tickets offered by the client.
+    fn resumption_scope<'v>(view: Pin<&mut Self::ReceiverView<'v>>) -> ResumptionScope
+    where
+        Self: 'v;
+
     /// Checks `peer`, the client's `quic_transport_parameters`, records
     /// what the connection learns from them, and gives the server's own,
     /// for `selected`, the target and application protocol. `resumed` is
@@ -189,6 +195,10 @@ pub struct Negotiated {
     /// what the ticket recorded, and `local` does not lower the limits
     /// 0-RTT relies on. Without a ticket it is not read.
     pub early_data: bool,
+    /// The [`ResumptionScope`] negotiated after the handshake to issue new
+    /// tickets under, which will be written into
+    /// [`Resumable::scope`](crate::server::ticket::Resumable::scope).
+    pub resumption_scope: ResumptionScope,
 }
 
 /// The fixed choices of a server's handshake.
@@ -1256,6 +1266,7 @@ where
                 if usize::from(index.get()) >= offered.identities().len() {
                     return Err(alert(ServerAlertError::TicketIndex { index }));
                 }
+                let open_scope = host.resumption_scope();
                 let state = opened.state();
                 let within_max_resumption = settings.max_resumption_lifetime.is_none_or(|limit| {
                     elapsed(state.resumable.authenticated_at, clock.now()).unwrap_or_default()
@@ -1263,7 +1274,8 @@ where
                 });
                 let fits = within_max_resumption
                     && state.resumable.suite.hash() == Some(suite.hash().algorithm())
-                    && state.resumable.target == selected.target;
+                    && state.resumable.target == selected.target
+                    && state.resumable.scope == open_scope;
                 fits.then_some((index, opened))
             }
             None => None,
@@ -1462,6 +1474,7 @@ pub struct ServerFinishedWrittenState<B: TlsCrypto, K, Z, T> {
     selected: SelectedTarget<T>,
     suite: SupportedSuite<B>,
     local: OpaqueData<Bytes>,
+    resumption_scope: ResumptionScope,
     resumed: bool,
     resumed_authenticated_at: Option<UtcDateTime>,
     psk_dhe: bool,
@@ -1828,6 +1841,7 @@ where
             selected,
             suite,
             local: negotiated.local,
+            resumption_scope: negotiated.resumption_scope,
             resumed,
             resumed_authenticated_at,
             psk_dhe,
@@ -1855,6 +1869,7 @@ where
             selected,
             suite,
             local,
+            resumption_scope,
             resumed,
             resumed_authenticated_at,
             psk_dhe,
@@ -1876,6 +1891,7 @@ where
             application_protocol: selected.application_protocol.clone(),
             target: selected.target.clone(),
             transport_parameters: local.data().clone(),
+            scope: resumption_scope,
             authenticated_at,
         });
         let issuing = session.as_ref().map(|session| tickets.issuing(session));

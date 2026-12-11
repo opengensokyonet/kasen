@@ -25,6 +25,7 @@
 use crate::{
     cipher_suite::CipherSuite,
     clock::{Clock, elapsed},
+    engine::ResumptionScope,
     extension::{alpn::ProtocolName, pre_shared_key::OfferedPsks, pre_shared_key::PskIndex},
     message::new_session_ticket::{TicketLifetime, TicketNonce},
     schedule::ResumptionPsk,
@@ -60,6 +61,9 @@ pub struct Resumable<T> {
     pub target: T,
     /// The server's own transport parameters, as it sent them.
     pub transport_parameters: Bytes,
+    /// The resumption scope under which tickets for this session are issued
+    /// and opened.
+    pub scope: ResumptionScope,
     /// When the client originally authenticated with a certificate (not via
     /// PSK resumption). Resumed connections inherit this timestamp so
     /// continuous resumption cannot extend authentication indefinitely.

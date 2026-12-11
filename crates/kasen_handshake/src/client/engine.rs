@@ -84,8 +84,8 @@ use crate::{
     crypto::TlsCrypto,
     engine::{
         CryptoInput, CryptoInputExt as _, CryptoLevel, CryptoOutput, CryptoOutputExt as _,
-        HandshakeError, MaxEarlyDataSizeError, ProtocolViolationError, encode, split_read,
-        split_write,
+        HandshakeError, MaxEarlyDataSizeError, ProtocolViolationError, ResumptionScope, encode,
+        split_read, split_write,
     },
     extension::{
         BlockEntry, ExtensionType, OpaqueData,
@@ -159,14 +159,24 @@ pub trait ClientTransport: ReceiverFamily {
     where
         Self: 'v;
 
+    /// Returns the [`ResumptionScope`] used to look up stored tickets for
+    /// this connection when building the ClientHello.
+    fn resumption_scope<'v>(view: Pin<&mut Self::ReceiverView<'v>>) -> ResumptionScope
+    where
+        Self: 'v;
+
     /// Checks `peer`, the server's `quic_transport_parameters`, against
     /// what the connection sent and received, such as the connection IDs
-    /// (RFC 9000 §7.3), and records them.
+    /// (RFC 9000 §7.3), records them, and returns the [`ResumptionScope`]
+    /// under which newly received tickets should be stored.
     ///
     /// # Errors
     ///
     /// As the implementation documents.
-    fn peer<'v>(view: Pin<&mut Self::ReceiverView<'v>>, peer: &[u8]) -> Result<(), Self::Error>
+    fn peer<'v>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        peer: &[u8],
+    ) -> Result<ResumptionScope, Self::Error>
     where
         Self: 'v;
 }
@@ -1553,6 +1563,7 @@ pub struct EncryptedExtensionsReadState<B: TlsCrypto, K, V, P, Z, A, G> {
     handshake: HandshakeSecret<Client, B>,
     selected_protocol: Option<ProtocolName<Bytes>>,
     peer_parameters: Bytes,
+    store_scope: ResumptionScope,
 }
 
 /// The state of a client's handshake after the server's Finished is verified:
@@ -1565,6 +1576,7 @@ pub struct ServerFinishedReadState<B: TlsCrypto, K, Z> {
     suite: SupportedSuite<B>,
     selected_protocol: Option<ProtocolName<Bytes>>,
     peer_parameters: Bytes,
+    store_scope: ResumptionScope,
     ticket_identity: SubjectPublicKey,
     authenticated_at: time::UtcDateTime,
     requested: Option<Bytes>,
@@ -1594,6 +1606,7 @@ pub struct ClientHandshakeCompletedState<B: TlsCrypto, K, Z> {
     suite: SupportedSuite<B>,
     selected_protocol: Option<ProtocolName<Bytes>>,
     peer_parameters: Bytes,
+    store_scope: ResumptionScope,
     ticket_identity: SubjectPublicKey,
     authenticated_at: time::UtcDateTime,
     resumption: ResumptionSecret<Client, B>,
@@ -1643,7 +1656,8 @@ where
         let (offer, attempt) = offering
             .offer(&backend, &target, &verifier.support())
             .map_err(|source| alert(ClientAlertError::Offer { source }))?;
-        let ticket = tickets.take(&target).and_then(|ticket| {
+        let take_scope = host.resumption_scope();
+        let ticket = tickets.take(&target, &take_scope).and_then(|ticket| {
             let hash = offer
                 .suites()
                 .iter()
@@ -2160,7 +2174,8 @@ where
             }
             (EarlyOffer::Offered | EarlyOffer::Withdrawn, false) => EarlyDataOutcome::Rejected,
         };
-        host.peer(&peer_parameters)
+        let store_scope = host
+            .peer(&peer_parameters)
             .map_err(|error| HandshakeError::Transport { source: error })?;
         let handshake = handshake.add(message.encoded());
         let read = EncryptedExtensionsRead {
@@ -2184,6 +2199,7 @@ where
             handshake,
             selected_protocol,
             peer_parameters,
+            store_scope,
         };
         Ok((read, state))
     }
@@ -2209,6 +2225,7 @@ where
             handshake,
             selected_protocol,
             peer_parameters,
+            store_scope,
         } = state;
         let hash = Some(suite.hash().algorithm());
 
@@ -2351,6 +2368,7 @@ where
             suite,
             selected_protocol,
             peer_parameters,
+            store_scope,
             ticket_identity,
             authenticated_at,
             requested,
@@ -2371,6 +2389,7 @@ where
             suite,
             selected_protocol,
             peer_parameters,
+            store_scope,
             ticket_identity,
             authenticated_at,
             requested,
@@ -2396,6 +2415,7 @@ where
             suite,
             selected_protocol,
             peer_parameters,
+            store_scope,
             ticket_identity,
             authenticated_at,
             resumption,
@@ -2414,6 +2434,7 @@ where
             suite,
             selected_protocol,
             peer_parameters,
+            store_scope,
             ticket_identity,
             authenticated_at,
             resumption,
@@ -2464,6 +2485,7 @@ where
             }
             tickets.store(
                 &target,
+                &store_scope,
                 stored_ticket(
                     &received,
                     &resumption,
@@ -2621,8 +2643,10 @@ mod tests {
             29, 30, 31, 32,
         ];
         let identity = SubjectPublicKey::from_spki(&spki).unwrap();
+        let scope = ResumptionScope::empty();
         store.store(
             &target,
+            &scope,
             stored_ticket(
                 &parsed_nst,
                 &resumption,
@@ -2636,7 +2660,7 @@ mod tests {
             ),
         );
 
-        let stored = store.take(&target).unwrap();
+        let stored = store.take(&target, &scope).unwrap();
         assert_eq!(stored.ticket.as_ref(), ticket_bytes.as_ref());
         assert_eq!(stored.transport_parameters.as_ref(), tp.data().as_ref());
         assert_eq!(

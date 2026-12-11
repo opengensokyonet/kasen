@@ -10,7 +10,7 @@ use core::{
 };
 use kasen_handshake::{
     client::engine::ClientTransport,
-    engine::{CryptoInput, CryptoLevel, CryptoOutput},
+    engine::{CryptoInput, CryptoLevel, CryptoOutput, ResumptionScope},
     extension::OpaqueData,
     server::{
         engine::{Negotiated, ServerTransport},
@@ -116,11 +116,14 @@ impl Outgoing {
 }
 
 /// The server's connection side of the transport parameters.
+#[derive(Default)]
 pub struct ServerParameters {
     pub local: Bytes,
     pub peer: Option<Bytes>,
     pub early_data: bool,
     pub refuse: bool,
+    pub open_scope: ResumptionScope,
+    pub negotiated_scope: ResumptionScope,
 }
 
 impl ServerParameters {
@@ -138,14 +141,18 @@ impl ServerParameters {
         Ok(Negotiated {
             local: OpaqueData::new(self.local.clone()).unwrap(),
             early_data: self.early_data && compatible,
+            resumption_scope: self.negotiated_scope.clone(),
         })
     }
 }
 
 /// The client's connection side of the transport parameters.
+#[derive(Default)]
 pub struct ClientParameters {
     pub local: Bytes,
     pub peer: Option<Bytes>,
+    pub take_scope: ResumptionScope,
+    pub store_scope: ResumptionScope,
 }
 
 /// What one side's handshake is lent: its CRYPTO streams and its side of
@@ -235,6 +242,13 @@ impl<P: Unpin + 'static> CryptoOutput for Side<P> {
 impl ServerTransport<&'static str> for ServerSide {
     type Error = Fault;
 
+    fn resumption_scope<'v>(view: Pin<&mut BorrowedReceiver<'v, ServerSide>>) -> ResumptionScope
+    where
+        Self: 'v,
+    {
+        view.get_pin_mut().get_mut().parameters.open_scope.clone()
+    }
+
     fn negotiate<'v>(
         view: Pin<&mut BorrowedReceiver<'v, ServerSide>>,
         peer: &[u8],
@@ -261,11 +275,22 @@ impl ClientTransport for ClientSide {
         OpaqueData::new(view.get_pin_mut().get_mut().parameters.local.clone()).unwrap()
     }
 
-    fn peer<'v>(view: Pin<&mut BorrowedReceiver<'v, ClientSide>>, peer: &[u8]) -> Result<(), Fault>
+    fn resumption_scope<'v>(view: Pin<&mut BorrowedReceiver<'v, ClientSide>>) -> ResumptionScope
     where
         Self: 'v,
     {
-        view.get_pin_mut().get_mut().parameters.peer = Some(Bytes::copy_from_slice(peer));
-        Ok(())
+        view.get_pin_mut().get_mut().parameters.take_scope.clone()
+    }
+
+    fn peer<'v>(
+        view: Pin<&mut BorrowedReceiver<'v, ClientSide>>,
+        peer: &[u8],
+    ) -> Result<ResumptionScope, Fault>
+    where
+        Self: 'v,
+    {
+        let parameters = &mut view.get_pin_mut().get_mut().parameters;
+        parameters.peer = Some(Bytes::copy_from_slice(peer));
+        Ok(parameters.store_scope.clone())
     }
 }

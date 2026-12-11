@@ -164,7 +164,8 @@ fn full_table_with_default_skip_reports_non_fatal_failure_and_preserves_existing
     // Hold onto the ticket from connection 1 so connection 2 is a full handshake
     // that attempts to store a 2nd ticket while the table is full.
     let target = ServerTarget::from_host_name("example.com").unwrap();
-    let first_ticket = endpoints.client_tickets.take(&target).unwrap();
+    let scope = ResumptionScope::empty();
+    let first_ticket = endpoints.client_tickets.take(&target, &scope).unwrap();
 
     let (c2, o2) = connect_observing_tickets(&endpoints);
     assert!(matches!(c2.server_end, Some(Ok(()))));
@@ -176,7 +177,9 @@ fn full_table_with_default_skip_reports_non_fatal_failure_and_preserves_existing
     );
 
     // Restore the first ticket to the client and verify it still resumes.
-    endpoints.client_tickets.store(&target, first_ticket);
+    endpoints
+        .client_tickets
+        .store(&target, &scope, first_ticket);
     let (c3, _) = connect_observing_tickets(&endpoints);
     assert!(matches!(c3.server_end, Some(Ok(()))));
     assert!(agreed(&c3.server_events, &c3.client_events).resumed);
@@ -196,12 +199,13 @@ fn full_table_with_evict_oldest_evicts_oldest_and_issues_new_ticket() {
     .with_full_policy(TableFullPolicy::EvictOldest);
 
     let target = ServerTarget::from_host_name("example.com").unwrap();
+    let scope = ResumptionScope::empty();
 
     // Connection 1 stores ticket 1; Connection 2 evicts ticket 1 and stores ticket 2.
     let (c1, o1) = connect_observing_tickets(&endpoints);
     assert!(matches!(c1.server_end, Some(Ok(()))));
     assert_eq!(o1, vec![ObservedTicketOutcome::Issued]);
-    let _ticket1 = endpoints.client_tickets.take(&target).unwrap();
+    let _ticket1 = endpoints.client_tickets.take(&target, &scope).unwrap();
 
     let (c2, o2) = connect_observing_tickets(&endpoints);
     assert!(matches!(c2.server_end, Some(Ok(()))));
@@ -216,19 +220,19 @@ fn full_table_with_evict_oldest_evicts_oldest_and_issues_new_ticket() {
     let (c3, _) = connect_observing_tickets(&endpoints);
     assert!(matches!(c3.server_end, Some(Ok(()))));
     assert!(agreed(&c3.server_events, &c3.client_events).resumed);
-    let _ = endpoints.client_tickets.take(&target);
+    let _ = endpoints.client_tickets.take(&target, &scope);
 
     // Now verify the oldest ticket was actually evicted:
     // store ticket_a, overwrite with ticket_b, then offer ticket_a -> full handshake.
     let (ca, _) = connect_observing_tickets(&endpoints);
     assert!(matches!(ca.server_end, Some(Ok(()))));
-    let ticket_a = endpoints.client_tickets.take(&target).unwrap();
+    let ticket_a = endpoints.client_tickets.take(&target, &scope).unwrap();
 
     let (cb, _) = connect_observing_tickets(&endpoints);
     assert!(matches!(cb.server_end, Some(Ok(()))));
-    let _ticket_b = endpoints.client_tickets.take(&target).unwrap();
+    let _ticket_b = endpoints.client_tickets.take(&target, &scope).unwrap();
 
-    endpoints.client_tickets.store(&target, ticket_a);
+    endpoints.client_tickets.store(&target, &scope, ticket_a);
     let (cc, _) = connect_observing_tickets(&endpoints);
     assert!(matches!(cc.server_end, Some(Ok(()))));
     assert!(!agreed(&cc.server_events, &cc.client_events).resumed);
@@ -373,7 +377,10 @@ fn multi_ticket_random_failure_reports_failed_then_advances_to_issue_next_slot()
     assert!(
         endpoints
             .client_tickets
-            .take(&ServerTarget::from_host_name("example.com").unwrap())
+            .take(
+                &ServerTarget::from_host_name("example.com").unwrap(),
+                &ResumptionScope::empty(),
+            )
             .is_some()
     );
 }

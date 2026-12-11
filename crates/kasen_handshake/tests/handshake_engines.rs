@@ -42,7 +42,7 @@ use kasen_handshake::{
         ticket::TakeOnceTicketMap,
     },
     clock::ManualClock,
-    engine::{CryptoLevel, HandshakeError, ProtocolViolationError},
+    engine::{CryptoLevel, HandshakeError, ProtocolViolationError, ResumptionScope},
     extension::alpn::{ProtocolName, ProtocolNameList},
     message::{HandshakeType, new_session_ticket::TicketLifetime},
     schedule::{CertificateVerifyError, ExporterLabel, FinishedError},
@@ -116,6 +116,7 @@ impl Wire {
                     peer: None,
                     early_data: true,
                     refuse: false,
+                    ..Default::default()
                 },
             },
             client: ClientSide {
@@ -124,6 +125,7 @@ impl Wire {
                 parameters: ClientParameters {
                     local: Bytes::from_static(b"client parameters"),
                     peer: None,
+                    ..Default::default()
                 },
             },
             seen: Vec::new(),
@@ -1490,6 +1492,8 @@ mod post_handshake;
 mod protocol_offer;
 #[path = "handshake_engines/resumption_lifetime.rs"]
 mod resumption_lifetime;
+#[path = "handshake_engines/resumption_scope.rs"]
+mod resumption_scope;
 #[path = "handshake_engines/retry_early_data.rs"]
 mod retry_early_data;
 #[path = "handshake_engines/retry_preference.rs"]

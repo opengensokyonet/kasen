@@ -4,13 +4,15 @@
 //! and takes one out when it connects to the same target again. A ticket
 //! taken out is not handed out again: a client should not reuse a ticket
 //! (RFC 9001 §4.5). A [`ClientTicketStore`] keeps them per
-//! [`ServerTarget`], so a ticket only resumes a connection to the target
-//! it came from; [`TakeOnceTicketMap`] keeps them in memory.
+//! [`ServerTarget`] and [`ResumptionScope`], so a ticket only resumes a
+//! connection to the target and scope it came from; [`TakeOnceTicketMap`]
+//! keeps them in memory.
 
 use crate::{
     cipher_suite::CipherSuite,
     client::ServerTarget,
     clock::{Clock, elapsed},
+    engine::ResumptionScope,
     extension::alpn::ProtocolName,
     message::new_session_ticket::TicketLifetime,
     schedule::ResumptionPsk,
@@ -19,7 +21,7 @@ use crate::{
 use alloc::{collections::VecDeque, sync::Arc};
 use bytes::Bytes;
 use core::{hash::BuildHasher, time::Duration};
-use hashbrown::HashMap;
+use hashbrown::{Equivalent, HashMap};
 use nitori_sync::{SharedState as _, Synchronization};
 use time::UtcDateTime;
 
@@ -98,56 +100,71 @@ impl core::fmt::Debug for StoredTicket {
     }
 }
 
-/// Where a client keeps its tickets, per target.
+/// Where a client keeps its tickets, per target and resumption scope.
 pub trait ClientTicketStore {
-    /// Takes a ticket for `target` out of the store, or `None` when it has
-    /// no usable one. The store does not hand the same ticket out again.
-    fn take(&self, target: &ServerTarget) -> Option<StoredTicket>;
+    /// Takes a ticket for `target` in `scope` out of the store, or `None`
+    /// when it has no usable one. The store does not hand the same ticket
+    /// out again.
+    fn take(&self, target: &ServerTarget, scope: &ResumptionScope) -> Option<StoredTicket>;
 
-    /// Keeps `ticket`, received from `target`.
-    fn store(&self, target: &ServerTarget, ticket: StoredTicket);
+    /// Keeps `ticket`, received from `target` under `scope`.
+    fn store(&self, target: &ServerTarget, scope: &ResumptionScope, ticket: StoredTicket);
 }
 
 impl<S: ClientTicketStore + ?Sized> ClientTicketStore for &S {
-    fn take(&self, target: &ServerTarget) -> Option<StoredTicket> {
-        (**self).take(target)
+    fn take(&self, target: &ServerTarget, scope: &ResumptionScope) -> Option<StoredTicket> {
+        (**self).take(target, scope)
     }
 
-    fn store(&self, target: &ServerTarget, ticket: StoredTicket) {
-        (**self).store(target, ticket);
+    fn store(&self, target: &ServerTarget, scope: &ResumptionScope, ticket: StoredTicket) {
+        (**self).store(target, scope, ticket);
     }
 }
 
 impl<S: ClientTicketStore + ?Sized> ClientTicketStore for Arc<S> {
-    fn take(&self, target: &ServerTarget) -> Option<StoredTicket> {
-        (**self).take(target)
+    fn take(&self, target: &ServerTarget, scope: &ResumptionScope) -> Option<StoredTicket> {
+        (**self).take(target, scope)
     }
 
-    fn store(&self, target: &ServerTarget, ticket: StoredTicket) {
-        (**self).store(target, ticket);
+    fn store(&self, target: &ServerTarget, scope: &ResumptionScope, ticket: StoredTicket) {
+        (**self).store(target, scope, ticket);
     }
 }
 
-/// Tickets in memory, a queue per target, each handed out once.
+/// Borrowed lookup key matching `(ServerTarget, ResumptionScope)` without cloning.
+#[derive(Hash)]
+struct TargetScopeRef<'a>(&'a ServerTarget, &'a ResumptionScope);
+
+impl Equivalent<(ServerTarget, ResumptionScope)> for TargetScopeRef<'_> {
+    fn equivalent(&self, key: &(ServerTarget, ResumptionScope)) -> bool {
+        self.0 == &key.0 && self.1 == &key.1
+    }
+}
+
+type TicketMap<S> = HashMap<(ServerTarget, ResumptionScope), VecDeque<StoredTicket>, S>;
+
+/// Tickets in memory, a queue per target and resumption scope, each handed
+/// out once.
 ///
-/// `take` hands out the newest ticket of the target that is still usable:
-/// younger than both its lifetime and the store's own maximum age, by the
-/// clock `K`; the ones that are not are dropped on the way. Each target
-/// keeps at most a fixed number of tickets, the oldest going first, and
-/// the store keeps at most [`TakeOnceTicketMap::TARGET_CAPACITY`] targets,
-/// a new one replacing an arbitrary one past it.
+/// `take` hands out the newest ticket of `(target, scope)` that is still
+/// usable: younger than both its lifetime and the store's own maximum age,
+/// by the clock `K`; the ones that are not are dropped on the way. Each
+/// `(target, scope)` keeps at most a fixed number of tickets, the oldest
+/// going first, and the store keeps at most
+/// [`TakeOnceTicketMap::TARGET_CAPACITY`] `(target, scope)` entries, a new
+/// one replacing an arbitrary one past it.
 ///
-/// The table is shared state of the family `Y`, its targets hashed by `S`.
+/// The table is shared state of the family `Y`, its entries hashed by `S`.
 pub struct TakeOnceTicketMap<K, Y: Synchronization, S> {
     clock: K,
     max_age: Duration,
     max_resumption_lifetime: Option<Duration>,
     per_target: usize,
-    tickets: Y::SharedState<HashMap<ServerTarget, VecDeque<StoredTicket>, S>>,
+    tickets: Y::SharedState<TicketMap<S>>,
 }
 
 impl<K, Y: Synchronization, S> TakeOnceTicketMap<K, Y, S> {
-    /// The most targets the store keeps tickets for.
+    /// The most `(target, scope)` entries the store keeps tickets for.
     pub const TARGET_CAPACITY: usize = 1024;
 
     /// The default maximum time after full authentication during which
@@ -169,7 +186,7 @@ impl<K, Y: Synchronization, S: BuildHasher + Default> TakeOnceTicketMap<K, Y, S>
     /// A store that hands out tickets younger than `max_age` (and within
     /// `Some(Self::DEFAULT_MAX_RESUMPTION_LIFETIME)` of full
     /// authentication) and keeps at most `per_target` of them for each
-    /// target.
+    /// `(target, scope)` entry.
     pub fn new(clock: K, max_age: Duration, per_target: usize) -> Self {
         Self {
             clock,
@@ -184,31 +201,36 @@ impl<K, Y: Synchronization, S: BuildHasher + Default> TakeOnceTicketMap<K, Y, S>
 impl<K: Clock, Y: Synchronization, S: BuildHasher> ClientTicketStore
     for TakeOnceTicketMap<K, Y, S>
 {
-    fn take(&self, target: &ServerTarget) -> Option<StoredTicket> {
+    fn take(&self, target: &ServerTarget, scope: &ResumptionScope) -> Option<StoredTicket> {
         let now = self.clock.now();
+        let key = TargetScopeRef(target, scope);
         self.tickets.with(|tickets| {
-            let queue = tickets.get_mut(target)?;
+            let queue = tickets.get_mut(&key)?;
             let found = core::iter::from_fn(|| queue.pop_back())
                 .find(|ticket| ticket.usable_at(now, self.max_age, self.max_resumption_lifetime));
             if queue.is_empty() {
-                tickets.remove(target);
+                tickets.remove(&key);
             }
             found
         })
     }
 
-    fn store(&self, target: &ServerTarget, ticket: StoredTicket) {
+    fn store(&self, target: &ServerTarget, scope: &ResumptionScope, ticket: StoredTicket) {
         if self.per_target == 0 {
             return;
         }
+        let key = TargetScopeRef(target, scope);
         self.tickets.with(|tickets| {
             if tickets.len() >= Self::TARGET_CAPACITY
-                && !tickets.contains_key(target)
+                && !tickets.contains_key(&key)
                 && let Some(evicted) = tickets.keys().next().cloned()
             {
                 tickets.remove(&evicted);
             }
-            let queue = tickets.entry(target.clone()).or_default();
+            let queue = match tickets.get_mut(&key) {
+                Some(queue) => queue,
+                None => tickets.entry((target.clone(), scope.clone())).or_default(),
+            };
             if queue.len() >= self.per_target {
                 queue.pop_front();
             }
@@ -222,8 +244,8 @@ mod tests {
     use super::{ClientTicketStore, StoredTicket, TakeOnceTicketMap};
     use crate::{
         cipher_suite::CipherSuite, client::ServerTarget, clock::ManualClock,
-        message::new_session_ticket::TicketLifetime, schedule::ResumptionPsk,
-        verify::SubjectPublicKey,
+        engine::ResumptionScope, message::new_session_ticket::TicketLifetime,
+        schedule::ResumptionPsk, verify::SubjectPublicKey,
     };
     use bytes::Bytes;
     use core::time::Duration;
@@ -268,43 +290,79 @@ mod tests {
 
     #[test]
     fn a_ticket_is_taken_once_and_only_for_its_target() {
+        let scope = ResumptionScope::empty();
         let store = Store::new(TestClock::new(start()), Duration::from_secs(3600), 4);
-        store.store(&target("example.com"), ticket(1, start()));
-        store.store(&target("example.com"), ticket(2, start()));
-        assert!(store.take(&target("example.net")).is_none());
-        assert_eq!(store.take(&target("Example.com")).unwrap().ticket[0], 2);
-        assert_eq!(store.take(&target("example.com")).unwrap().ticket[0], 1);
-        assert!(store.take(&target("example.com")).is_none());
+        store.store(&target("example.com"), &scope, ticket(1, start()));
+        store.store(&target("example.com"), &scope, ticket(2, start()));
+        assert!(store.take(&target("example.net"), &scope).is_none());
+        assert_eq!(
+            store.take(&target("Example.com"), &scope).unwrap().ticket[0],
+            2
+        );
+        assert_eq!(
+            store.take(&target("example.com"), &scope).unwrap().ticket[0],
+            1
+        );
+        assert!(store.take(&target("example.com"), &scope).is_none());
+    }
+
+    #[test]
+    fn tickets_under_same_target_are_isolated_by_resumption_scope() {
+        let store = Store::new(TestClock::new(start()), Duration::from_secs(3600), 2);
+        let example = target("example.com");
+        let scope_a = ResumptionScope::from_static(b"v1");
+        let scope_b = ResumptionScope::from_static(b"v2");
+
+        store.store(&example, &scope_a, ticket(1, start()));
+        store.store(&example, &scope_b, ticket(2, start()));
+
+        assert!(store.take(&example, &ResumptionScope::empty()).is_none());
+        assert_eq!(store.take(&example, &scope_a).unwrap().ticket[0], 1);
+        assert!(store.take(&example, &scope_a).is_none());
+        assert_eq!(store.take(&example, &scope_b).unwrap().ticket[0], 2);
+        assert!(store.take(&example, &scope_b).is_none());
     }
 
     #[test]
     fn a_ticket_past_its_lifetime_or_the_maximum_age_is_dropped() {
+        let scope = ResumptionScope::empty();
         let clock = TestClock::new(start());
         let store = Store::new(&clock, Duration::from_secs(300), 4);
-        store.store(&target("example.com"), ticket(1, start()));
+        store.store(&target("example.com"), &scope, ticket(1, start()));
         clock.advance(Duration::from_secs(300)).unwrap();
-        assert!(store.take(&target("example.com")).is_none());
+        assert!(store.take(&target("example.com"), &scope).is_none());
         let long = Store::new(&clock, Duration::from_secs(3600), 4);
-        long.store(&target("example.com"), ticket(1, start()));
+        long.store(&target("example.com"), &scope, ticket(1, start()));
         long.store(
             &target("example.com"),
+            &scope,
             ticket(2, start() + Duration::from_secs(250)),
         );
         clock.advance(Duration::from_secs(400)).unwrap();
         // The newer ticket, received 450 s ago, is within its 600 s.
-        assert_eq!(long.take(&target("example.com")).unwrap().ticket[0], 2);
-        assert!(long.take(&target("example.com")).is_none());
+        assert_eq!(
+            long.take(&target("example.com"), &scope).unwrap().ticket[0],
+            2
+        );
+        assert!(long.take(&target("example.com"), &scope).is_none());
     }
 
     #[test]
     fn each_target_keeps_its_newest_tickets() {
+        let scope = ResumptionScope::empty();
         let store = Store::new(TestClock::new(start()), Duration::from_secs(3600), 2);
         for byte in 1..=3 {
-            store.store(&target("example.com"), ticket(byte, start()));
+            store.store(&target("example.com"), &scope, ticket(byte, start()));
         }
-        assert_eq!(store.take(&target("example.com")).unwrap().ticket[0], 3);
-        assert_eq!(store.take(&target("example.com")).unwrap().ticket[0], 2);
-        assert!(store.take(&target("example.com")).is_none());
+        assert_eq!(
+            store.take(&target("example.com"), &scope).unwrap().ticket[0],
+            3
+        );
+        assert_eq!(
+            store.take(&target("example.com"), &scope).unwrap().ticket[0],
+            2
+        );
+        assert!(store.take(&target("example.com"), &scope).is_none());
     }
 
     #[test]
@@ -323,6 +381,7 @@ mod tests {
 
     #[test]
     fn tickets_past_max_resumption_lifetime_are_dropped_unless_unlimited() {
+        let scope = ResumptionScope::empty();
         let clock = TestClock::new(start());
         let store = Store::new(&clock, Duration::from_secs(3600), 4)
             .with_max_resumption_lifetime(Some(Duration::from_secs(500)));
@@ -330,44 +389,45 @@ mod tests {
         // Received at +400s with a 600s ticket lifetime, but authenticated at `start()`.
         let mut renewed = ticket(1, start() + Duration::from_secs(400));
         renewed.authenticated_at = start();
-        store.store(&target("example.com"), renewed);
+        store.store(&target("example.com"), &scope, renewed);
 
         clock.advance(Duration::from_secs(499)).unwrap();
-        assert!(store.take(&target("example.com")).is_some());
+        assert!(store.take(&target("example.com"), &scope).is_some());
 
         let mut renewed2 = ticket(2, start() + Duration::from_secs(400));
         renewed2.authenticated_at = start();
-        store.store(&target("example.com"), renewed2);
+        store.store(&target("example.com"), &scope, renewed2);
         clock.advance(Duration::from_secs(1)).unwrap();
         // Still within ticket's own 600s lifetime (only 100s since received_at),
         // but past 500s since authenticated_at.
-        assert!(store.take(&target("example.com")).is_none());
+        assert!(store.take(&target("example.com"), &scope).is_none());
 
         // With `None`, total auth age is unbounded; only `received_at` + `min(lifetime, max_age)` applies.
         let unlimited =
             Store::new(&clock, Duration::from_secs(3600), 4).with_max_resumption_lifetime(None);
         let mut renewed3 = ticket(3, start() + Duration::from_secs(400));
         renewed3.authenticated_at = start();
-        unlimited.store(&target("example.com"), renewed3);
-        assert!(unlimited.take(&target("example.com")).is_some());
+        unlimited.store(&target("example.com"), &scope, renewed3);
+        assert!(unlimited.take(&target("example.com"), &scope).is_some());
     }
 
     #[test]
     fn clock_rollback_does_not_fail_open_with_zero_lifetime_or_zero_resumption_window() {
+        let scope = ResumptionScope::empty();
         let clock = TestClock::new(start());
         let target = target("example.com");
 
         let zero_window = Store::new(&clock, Duration::from_secs(3600), 4)
             .with_max_resumption_lifetime(Some(Duration::ZERO));
-        zero_window.store(&target, ticket(1, start()));
+        zero_window.store(&target, &scope, ticket(1, start()));
 
         let zero_lifetime = Store::new(&clock, Duration::from_secs(3600), 4);
         let mut t = ticket(2, start());
         t.lifetime = TicketLifetime::new(0).unwrap();
-        zero_lifetime.store(&target, t);
+        zero_lifetime.store(&target, &scope, t);
 
         clock.set(start() - Duration::from_secs(1));
-        assert!(zero_window.take(&target).is_none());
-        assert!(zero_lifetime.take(&target).is_none());
+        assert!(zero_window.take(&target, &scope).is_none());
+        assert!(zero_lifetime.take(&target, &scope).is_none());
     }
 }

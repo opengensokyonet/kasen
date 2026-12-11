@@ -76,6 +76,7 @@ fn server_side(bytes: &[u8]) -> ServerSide {
             peer: None,
             early_data: false,
             refuse: false,
+            ..Default::default()
         },
     }
 }

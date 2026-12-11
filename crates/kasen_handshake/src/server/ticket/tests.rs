@@ -5,6 +5,7 @@ use super::{
 use crate::{
     cipher_suite::CipherSuite,
     clock::{Clock as _, ManualClock},
+    engine::ResumptionScope,
     extension::pre_shared_key::{OfferedPsks, PskBinderEntry, PskIdentity, PskIndex},
     message::new_session_ticket::{TicketLifetime, TicketNonce},
     schedule::ResumptionPsk,
@@ -51,6 +52,7 @@ fn session(authenticated_at: UtcDateTime) -> Resumable<&'static str> {
         application_protocol: None,
         target: "example.com",
         transport_parameters: Bytes::from_static(&[1, 2, 3]),
+        scope: ResumptionScope::empty(),
         authenticated_at,
     }
 }

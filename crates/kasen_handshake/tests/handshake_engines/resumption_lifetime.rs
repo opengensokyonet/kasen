@@ -126,6 +126,7 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
     let limit = Some(Duration::from_secs(5000));
     let endpoints = endpoints_with_max_resumption(3000, limit);
     let target = ServerTarget::from_host_name("example.com").unwrap();
+    let scope = ResumptionScope::empty();
     let auth_time = now();
 
     // Round 1: full handshake at t = 0.
@@ -135,10 +136,10 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
     assert!(!a1.resumed);
 
     // Peek at stored ticket to verify authenticated_at == auth_time and lifetime == 3000.
-    let t1 = endpoints.client_tickets.take(&target).unwrap();
+    let t1 = endpoints.client_tickets.take(&target, &scope).unwrap();
     assert_eq!(t1.authenticated_at, auth_time);
     assert_eq!(t1.lifetime.seconds(), 3000);
-    endpoints.client_tickets.store(&target, t1);
+    endpoints.client_tickets.store(&target, &scope, t1);
 
     // Round 2 at t = +2500s: resumes, renewed ticket lifetime clamped to 2500s (5000 - 2500).
     endpoints.clock.advance(Duration::from_secs(2500)).unwrap();
@@ -147,10 +148,10 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
     let a2 = agreed(&second.server_events, &second.client_events);
     assert!(a2.resumed);
 
-    let t2 = endpoints.client_tickets.take(&target).unwrap();
+    let t2 = endpoints.client_tickets.take(&target, &scope).unwrap();
     assert_eq!(t2.authenticated_at, auth_time);
     assert_eq!(t2.lifetime.seconds(), 2500);
-    endpoints.client_tickets.store(&target, t2);
+    endpoints.client_tickets.store(&target, &scope, t2);
 
     // Round 3 at t = +4500s: resumes, renewed ticket lifetime clamped to 500s (5000 - 4500).
     endpoints.clock.advance(Duration::from_secs(2000)).unwrap();
@@ -159,10 +160,10 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
     let a3 = agreed(&third.server_events, &third.client_events);
     assert!(a3.resumed);
 
-    let t3 = endpoints.client_tickets.take(&target).unwrap();
+    let t3 = endpoints.client_tickets.take(&target, &scope).unwrap();
     assert_eq!(t3.authenticated_at, auth_time);
     assert_eq!(t3.lifetime.seconds(), 500);
-    endpoints.client_tickets.store(&target, t3);
+    endpoints.client_tickets.store(&target, &scope, t3);
 
     // Advance to t = +4999.5s (< 1s left): if client still holds a ticket and
     // resumes, the server stops issuing new tickets (< 1s remaining).
@@ -190,7 +191,7 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
     // Keep a copy of the ticket before client store drops it at +5000s.
     let saved = endpoints_server_reject
         .client_tickets
-        .take(&target)
+        .take(&target, &scope)
         .unwrap();
     endpoints_server_reject
         .clock
@@ -206,7 +207,7 @@ fn continuous_resumption_inherits_authenticated_at_and_stops_at_max_lifetime() {
         )
         .with_max_resumption_lifetime(None),
     );
-    unlimited_client_map.store(&target, saved);
+    unlimited_client_map.store(&target, &scope, saved);
     let mut endpoints_mixed = endpoints_server_reject;
     endpoints_mixed.client_tickets = unlimited_client_map;
     let rejected = connect_with_settings(&endpoints_mixed, limit);
@@ -355,7 +356,10 @@ fn engine_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_window() 
 
     let stored = endpoints
         .client_tickets
-        .take(&ServerTarget::from_host_name("example.com").unwrap())
+        .take(
+            &ServerTarget::from_host_name("example.com").unwrap(),
+            &ResumptionScope::empty(),
+        )
         .unwrap();
     assert_eq!(stored.lifetime.seconds(), 1200);
 }
@@ -364,6 +368,7 @@ fn engine_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_window() 
 fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_open_or_emit_tickets()
 {
     let target = ServerTarget::from_host_name("example.com").unwrap();
+    let scope = ResumptionScope::empty();
     let auth_time = now();
 
     // 1. Server configured with TicketLifetime(0) emits no tickets.
@@ -382,7 +387,7 @@ fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_ope
     let endpoints = endpoints_with_max_resumption(3600, Some(Duration::from_secs(3600)));
     let c1 = connect_with_settings(&endpoints, Some(Duration::from_secs(3600)));
     assert!(matches!(c1.server_end, Some(Ok(()))));
-    let saved = endpoints.client_tickets.take(&target).unwrap();
+    let saved = endpoints.client_tickets.take(&target, &scope).unwrap();
 
     endpoints.clock.set(auth_time - Duration::from_secs(1));
 
@@ -395,8 +400,8 @@ fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_ope
         )
         .with_max_resumption_lifetime(Some(Duration::ZERO)),
     );
-    zero_client_map.store(&target, saved);
-    assert!(zero_client_map.take(&target).is_none());
+    zero_client_map.store(&target, &scope, saved);
+    assert!(zero_client_map.take(&target, &scope).is_none());
 
     // Even if an unlimited client forces the ticket onto the wire, a server
     // with `Some(Duration::ZERO)` does not fail-open on rollback and emits
@@ -404,7 +409,7 @@ fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_ope
     let mut ep = endpoints_with_max_resumption(3600, Some(Duration::from_secs(3600)));
     let c = connect_with_settings(&ep, Some(Duration::from_secs(3600)));
     assert!(matches!(c.server_end, Some(Ok(()))));
-    let t = ep.client_tickets.take(&target).unwrap();
+    let t = ep.client_tickets.take(&target, &scope).unwrap();
     ep.clock.set(auth_time - Duration::from_secs(1));
     ep.server_tickets = ep
         .server_tickets
@@ -413,7 +418,7 @@ fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_ope
         TakeOnceTicketMap::new(Arc::clone(&ep.clock), Duration::from_secs(30 * 86_400), 4)
             .with_max_resumption_lifetime(None),
     );
-    unlimited_client.store(&target, t);
+    unlimited_client.store(&target, &scope, t);
     ep.client_tickets = unlimited_client;
     let res = connect_with_settings(&ep, Some(Duration::ZERO));
     assert!(matches!(res.server_end, Some(Ok(()))));
@@ -550,7 +555,10 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
     );
     let stored = endpoints
         .client_tickets
-        .take(&ServerTarget::from_host_name("example.com").unwrap())
+        .take(
+            &ServerTarget::from_host_name("example.com").unwrap(),
+            &ResumptionScope::empty(),
+        )
         .unwrap();
     assert_eq!(stored.lifetime.seconds(), 600);
 }

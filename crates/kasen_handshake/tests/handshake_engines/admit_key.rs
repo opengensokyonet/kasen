@@ -408,7 +408,10 @@ fn admit_early_data_closure_skips_hashing_when_not_called() {
     // First 0-RTT handshake: evaluate_key = false -> closure not invoked, no key hash started.
     let ticket_stored = endpoints
         .client_tickets
-        .take(&ServerTarget::from_host_name("example.com").unwrap())
+        .take(
+            &ServerTarget::from_host_name("example.com").unwrap(),
+            &ResumptionScope::empty(),
+        )
         .unwrap();
     // Put a copy back for the second run.
     let ticket_copy = kasen_handshake::client::ticket::StoredTicket {
@@ -427,6 +430,7 @@ fn admit_early_data_closure_skips_hashing_when_not_called() {
     use kasen_handshake::client::ticket::ClientTicketStore as _;
     endpoints.client_tickets.store(
         &ServerTarget::from_host_name("example.com").unwrap(),
+        &ResumptionScope::empty(),
         ticket_stored,
     );
 
@@ -447,6 +451,7 @@ fn admit_early_data_closure_skips_hashing_when_not_called() {
     // Second 0-RTT handshake with the same ticket: evaluate_key = true -> exactly one extra Hash::start.
     endpoints.client_tickets.store(
         &ServerTarget::from_host_name("example.com").unwrap(),
+        &ResumptionScope::empty(),
         ticket_copy,
     );
     let policy_eager = RecordingAdmitPolicy {
@@ -533,10 +538,13 @@ fn client_hello_key_covers_only_authenticated_prefix_excluding_binders() {
     assert!(matches!(end, Some(Ok(()))));
 
     let target = ServerTarget::from_host_name("example.com").unwrap();
-    let ticket_stored = endpoints.client_tickets.take(&target).unwrap();
+    let scope = ResumptionScope::empty();
+    let ticket_stored = endpoints.client_tickets.take(&target, &scope).unwrap();
     let psk = ResumptionPsk::new(Secret::new(ticket_stored.psk.secret().as_bytes()).unwrap());
     use kasen_handshake::client::ticket::ClientTicketStore as _;
-    endpoints.client_tickets.store(&target, ticket_stored);
+    endpoints
+        .client_tickets
+        .store(&target, &scope, ticket_stored);
 
     // Produce a 0-RTT ClientHello from the client engine.
     let mut client_wire = Wire::new();

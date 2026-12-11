@@ -50,7 +50,7 @@ fn stored_ticket_detaches_from_received_encrypted_extensions_and_completed_slice
     let target = ServerTarget::from_host_name("example.com").unwrap();
     let stored = endpoints
         .client_tickets
-        .take(&target)
+        .take(&target, &ResumptionScope::empty())
         .expect("stored ticket");
 
     assert_eq!(stored.transport_parameters.as_ref(), b"server parameters");

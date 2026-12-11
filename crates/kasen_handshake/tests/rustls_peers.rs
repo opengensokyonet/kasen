@@ -410,6 +410,7 @@ mod server_engine {
                 peer: None,
                 early_data: true,
                 refuse: false,
+                ..Default::default()
             },
         };
         let (events, end) = run(&mut peer, &mut side, |side| {
@@ -646,6 +647,7 @@ mod client_engine {
             parameters: ClientParameters {
                 local: Bytes::from_static(CLIENT_PARAMETERS),
                 peer: None,
+                ..Default::default()
             },
         };
         let (events, end) = run(&mut peer, &mut side, |side| {
