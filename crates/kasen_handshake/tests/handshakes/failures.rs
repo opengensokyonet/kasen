@@ -1,4 +1,6 @@
 use super::*;
+use kasen_handshake::message::codec::ReadHandshakeMessageError;
+use nitori_crypto::ServerShareError;
 
 #[test]
 fn a_changed_server_finished_fails_with_decrypt_error() {
@@ -425,4 +427,94 @@ fn a_ticket_with_another_early_data_size_is_a_protocol_violation() {
     let again = connect!(&endpoints, Wire::new(), "example.com", unchanged);
     let agreed = agreed(&again.server_events, &again.client_events);
     assert!(!agreed.resumed);
+}
+
+/// RFC 9846 §7.4.2: a shared secret of zeros ends the handshake. The share
+/// that gives it is well formed but invalid, which calls for
+/// illegal_parameter (§6).
+#[test]
+fn an_invalid_client_share_fails_with_illegal_parameter() {
+    let endpoints = Endpoints::new();
+    let change = |from, _, bytes: &mut Vec<u8>| {
+        if from == Sender::Client
+            && messages(bytes).first().map(|m| m.0) == Some(HandshakeType::CLIENT_HELLO)
+        {
+            // key_share with one entry, of X25519 and 32 bytes.
+            let header = [0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20];
+            let at = bytes
+                .windows(header.len())
+                .position(|window| window == header)
+                .expect("the share");
+            bytes[at + header.len()..][..32].fill(0);
+        }
+    };
+    let connection = connect!(&endpoints, Wire::new(), "example.com", change);
+    let end = connection.server_end;
+    assert!(matches!(
+        end.as_ref().and_then(|end| end.as_ref().err()?.failure()),
+        Some(ServerAlertError::KeyExchange {
+            source: ServerShareError::InvalidPeerShare { .. }
+        })
+    ));
+    assert_eq!(alert_of(end), AlertDescription::ILLEGAL_PARAMETER);
+    assert!(connection.server_events.is_empty());
+}
+
+/// RFC 9846 §4: a message in an unexpected order calls for
+/// unexpected_message.
+#[test]
+fn server_messages_out_of_order_fail_with_unexpected_message() {
+    let extensions = vec![HandshakeType::ENCRYPTED_EXTENSIONS.get(), 0, 0, 2, 0, 0];
+    let ticket = vec![HandshakeType::NEW_SESSION_TICKET.get(), 0, 0, 0];
+    let without_certificate = [HandshakeType::ENCRYPTED_EXTENSIONS, HandshakeType::FINISHED];
+    // What the server sends at a level becomes the bytes given, then its own
+    // messages of the types given; the last of them is refused.
+    for (changed, first, kept, refused) in [
+        (
+            CryptoLevel::Initial,
+            extensions,
+            &[][..],
+            HandshakeType::ENCRYPTED_EXTENSIONS,
+        ),
+        (
+            CryptoLevel::Initial,
+            ticket.clone(),
+            &[],
+            HandshakeType::NEW_SESSION_TICKET,
+        ),
+        (
+            CryptoLevel::Handshake,
+            ticket,
+            &[],
+            HandshakeType::NEW_SESSION_TICKET,
+        ),
+        (
+            CryptoLevel::Handshake,
+            Vec::new(),
+            &without_certificate,
+            HandshakeType::FINISHED,
+        ),
+    ] {
+        let endpoints = Endpoints::new();
+        let change = |from, level, bytes: &mut Vec<u8>| {
+            if from == Sender::Server && level == changed {
+                let mut sent = first.clone();
+                for (found, range) in messages(bytes) {
+                    if kept.contains(&found) {
+                        sent.extend_from_slice(&bytes[range]);
+                    }
+                }
+                *bytes = sent;
+            }
+        };
+        let connection = connect!(&endpoints, Wire::new(), "example.com", change);
+        let end = connection.client_end;
+        assert!(matches!(
+            end.as_ref().and_then(|end| end.as_ref().err()?.failure()),
+            Some(ClientAlertError::Message {
+                source: ReadHandshakeMessageError::Unexpected { source }
+            }) if source.message_type() == refused
+        ));
+        assert_eq!(alert_of(end), AlertDescription::UNEXPECTED_MESSAGE);
+    }
 }

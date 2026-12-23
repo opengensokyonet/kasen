@@ -2,19 +2,22 @@ use super::{
     key_schedule::{HandshakeSecrets, Transcript},
     *,
 };
-use kasen_handshake::message::certificate_verify::codec::read_certificate_verify;
-use nitori_crypto::SignatureVerify as _;
+use kasen_handshake::{
+    extension::UnknownExtension, message::certificate_verify::codec::read_certificate_verify,
+};
+use nitori_crypto::{AeadAlgorithm, SignatureVerify as _};
 
 /// A client written out with a key schedule of its own, for a ClientHello the
 /// client does not send: one that may leave out
 /// psk_key_exchange_modes or server_name, or have
-/// signature_algorithms_cert. It offers one suite, one group and Ed25519,
-/// verifies the server as the client does and writes its Finished; what
-/// the server sends after that stays on the wire.
+/// signature_algorithms_cert or values the server does not know. It offers one
+/// suite, one group and Ed25519, verifies the server as the client does and
+/// writes its Finished; what the server sends after that stays on the wire.
 pub(super) struct ScriptedClient {
     psk_modes: bool,
     server_name: bool,
     certificate_schemes: Option<Vec<SignatureScheme>>,
+    unknown_values: bool,
     step: ScriptedStep,
 }
 
@@ -36,6 +39,7 @@ impl ScriptedClient {
             psk_modes,
             server_name: true,
             certificate_schemes: None,
+            unknown_values: false,
             step: ScriptedStep::Start,
         }
     }
@@ -52,6 +56,15 @@ impl ScriptedClient {
     pub(super) fn without_server_name() -> Self {
         Self {
             server_name: false,
+            ..Self::new(true)
+        }
+    }
+
+    /// The client whose lists each start with values the server does not know
+    /// or use, and whose ClientHello has an extension of an unknown type.
+    fn with_unknown_values() -> Self {
+        Self {
+            unknown_values: true,
             ..Self::new(true)
         }
     }
@@ -116,29 +129,52 @@ impl ScriptedClient {
         }
     }
 
+    /// The list of `value`, after `unknown` when `unknown_values`.
+    fn list<T>(&self, unknown: impl IntoIterator<Item = T>, value: T) -> Vec<T> {
+        let mut list = Vec::new();
+        if self.unknown_values {
+            list.extend(unknown);
+        }
+        list.push(value);
+        list
+    }
+
     /// The ClientHello, with psk_key_exchange_modes naming psk_dhe_ke when
-    /// `psk_modes`, server_name when `server_name`, and
-    /// signature_algorithms_cert with `certificate_schemes`.
+    /// `psk_modes`, server_name when `server_name`,
+    /// signature_algorithms_cert with `certificate_schemes`, and unknown
+    /// values when `unknown_values`.
     fn hello(&self, share: &[u8]) -> ClientHello<Bytes> {
+        let versions = self.list(
+            [ProtocolVersion::new(0x1a1a), ProtocolVersion::TLS_1_2],
+            ProtocolVersion::TLS_1_3,
+        );
+        let unknown_group = NamedGroup::new(0x2a2a);
+        let groups = self.list([unknown_group], NamedGroup::X25519);
+        let schemes = self.list([SignatureScheme::new(0x3a3a)], SignatureScheme::ED25519);
+        let shares = self.list(
+            [KeyShareEntry::new(unknown_group, Bytes::from_static(&[0xaa; 16])).unwrap()],
+            KeyShareEntry::new(NamedGroup::X25519, Bytes::copy_from_slice(share)).unwrap(),
+        );
+        let modes = self.list(
+            [PskKeyExchangeMode::new(0x55)],
+            PskKeyExchangeMode::PSK_DHE_KE,
+        );
+        // QUIC does not use TLS_AES_128_CCM_8_SHA256 (RFC 9001 §5.3).
+        let suites = self.list(
+            [
+                CipherSuite::new(0x0a0a),
+                CipherSuite::TLS_AES_128_CCM_8_SHA256,
+            ],
+            CipherSuite::TLS_AES_128_GCM_SHA256,
+        );
         let mut extensions = vec![
-            ClientHelloExtension::SupportedVersions(
-                CodePointList::new(vec![ProtocolVersion::TLS_1_3]).unwrap(),
-            ),
-            ClientHelloExtension::SupportedGroups(
-                CodePointList::new(vec![NamedGroup::X25519]).unwrap(),
-            ),
-            ClientHelloExtension::SignatureAlgorithms(
-                CodePointList::new(vec![SignatureScheme::ED25519]).unwrap(),
-            ),
+            ClientHelloExtension::SupportedVersions(CodePointList::new(versions).unwrap()),
+            ClientHelloExtension::SupportedGroups(CodePointList::new(groups).unwrap()),
+            ClientHelloExtension::SignatureAlgorithms(CodePointList::new(schemes).unwrap()),
             ClientHelloExtension::ApplicationLayerProtocolNegotiation(
                 ProtocolNameList::new(vec![h3()]).unwrap(),
             ),
-            ClientHelloExtension::KeyShare(
-                ClientShares::new(vec![
-                    KeyShareEntry::new(NamedGroup::X25519, Bytes::copy_from_slice(share)).unwrap(),
-                ])
-                .unwrap(),
-            ),
+            ClientHelloExtension::KeyShare(ClientShares::new(shares).unwrap()),
             ClientHelloExtension::QuicTransportParameters(
                 OpaqueData::new(Bytes::from_static(b"client parameters")).unwrap(),
             ),
@@ -155,14 +191,20 @@ impl ScriptedClient {
         }
         if self.psk_modes {
             extensions.push(ClientHelloExtension::PskKeyExchangeModes(
-                ByteCodePointList::new(vec![PskKeyExchangeMode::PSK_DHE_KE]).unwrap(),
+                ByteCodePointList::new(modes).unwrap(),
+            ));
+        }
+        if self.unknown_values {
+            extensions.push(ClientHelloExtension::Unknown(
+                UnknownExtension::new(ExtensionType::new(0x4a4a), Bytes::from_static(&[1, 2, 3]))
+                    .unwrap(),
             ));
         }
         ClientHello::new(
             ProtocolVersion::TLS_1_2,
             HelloRandom([7; 32]),
             LegacySessionId::EMPTY,
-            CodePointList::new(vec![CipherSuite::TLS_AES_128_GCM_SHA256]).unwrap(),
+            CodePointList::new(suites).unwrap(),
             extensions,
         )
         .unwrap()
@@ -251,4 +293,37 @@ fn bytes_after_the_clients_finished_fail_through_the_connection() {
             "psk_modes {psk_modes}"
         );
     }
+}
+
+/// RFC 9846 §9.3, RFC 9001 §5.3: the server ignores what it does not know or
+/// use, and takes the value after it from each list.
+#[test]
+fn unknown_values_in_a_client_hello_are_ignored() {
+    let endpoints = Endpoints::new();
+    let mut wire = Wire::new();
+    let mut server = pin!(LentCall::<ServerSide, _>::new(Serve::new(
+        server_handshake!(&endpoints),
+        MessageLimits::default()
+    )));
+    let mut client = ScriptedClient::with_unknown_values();
+    let run = run(
+        &mut wire,
+        |wire| poll_server!(server, wire),
+        |wire| client.poll(wire),
+        unchanged,
+    );
+    assert!(matches!(run.server_end, Some(Ok(()))));
+    assert!(run.client_end.is_some());
+    assert!(matches!(
+        run.server_events.first(),
+        Some(ServerEvent::ServerHelloWritten(ServerHelloWritten {
+            aead: AeadAlgorithm::Aes128Gcm,
+            ..
+        }))
+    ));
+    // Tickets go only to a client that names psk_dhe_ke.
+    assert_eq!(
+        wire.seen(Sender::Server, HandshakeType::NEW_SESSION_TICKET),
+        2
+    );
 }

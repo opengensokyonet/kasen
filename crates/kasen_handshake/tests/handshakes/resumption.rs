@@ -98,3 +98,38 @@ fn a_ticket_without_0_rtt_resumes_without_offering_it() {
     assert!(agreed.resumed && !agreed.zero_rtt);
     assert_eq!(agreed.early_data, EarlyDataOutcome::NotOffered);
 }
+
+/// RFC 9846 §8, §8.1: a server accepts the 0-RTT of one ClientHello once. Its
+/// ticket is spent then, so the same ClientHello gets a full handshake.
+#[test]
+fn a_replayed_client_hello_gets_no_0_rtt() {
+    let endpoints = Endpoints::new();
+    connect!(&endpoints, Wire::new(), "example.com", unchanged);
+    let mut hello = Vec::new();
+    let record = |from, level, bytes: &mut Vec<u8>| {
+        if from == Sender::Client && level == CryptoLevel::Initial {
+            hello.clone_from(bytes);
+        }
+    };
+    let first = connect!(&endpoints, Wire::new(), "example.com", record);
+    let agreed = agreed(&first.server_events, &first.client_events);
+    assert!(agreed.resumed && agreed.zero_rtt);
+
+    let replay = |from, level, bytes: &mut Vec<u8>| {
+        if from == Sender::Client && level == CryptoLevel::Initial {
+            bytes.clone_from(&hello);
+        }
+    };
+    let second = connect!(&endpoints, Wire::new(), "example.com", replay);
+    assert!(matches!(
+        second.server_events.first(),
+        Some(ServerEvent::ServerHelloWritten(ServerHelloWritten {
+            zero_rtt: None,
+            ..
+        }))
+    ));
+    assert_eq!(
+        second.wire.seen(Sender::Server, HandshakeType::CERTIFICATE),
+        1
+    );
+}
