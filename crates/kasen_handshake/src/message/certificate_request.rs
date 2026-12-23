@@ -249,17 +249,18 @@ pub mod codec {
                 extensions.push(X::Unknown(UnknownExtension::read(extension_type, data)));
                 continue;
             };
-            extensions.push(match restricted {
-                R::ServerName => {
-                    X::ServerName(read_server_name(&mut data).context(ServerNameSnafu)?)
-                }
-                R::SignatureAlgorithms => X::SignatureAlgorithms(
+            extensions.extend(match restricted {
+                // Without a host_name it counts as absent.
+                R::ServerName => read_server_name(&mut data)
+                    .context(ServerNameSnafu)?
+                    .map(X::ServerName),
+                R::SignatureAlgorithms => Some(X::SignatureAlgorithms(
                     read_code_point_list(&mut data).context(SignatureAlgorithmsSnafu)?,
-                ),
-                R::SignatureAlgorithmsCert => X::SignatureAlgorithmsCert(
+                )),
+                R::SignatureAlgorithmsCert => Some(X::SignatureAlgorithmsCert(
                     read_code_point_list(&mut data).context(SignatureAlgorithmsCertSnafu)?,
-                ),
-                R::SignedCertificateTimestamp => X::SignedCertificateTimestamp,
+                )),
+                R::SignedCertificateTimestamp => Some(X::SignedCertificateTimestamp),
                 other => {
                     return Err(
                         not_allowed(other, CertificateRequestDisallowedExtension::of).into(),
@@ -464,6 +465,26 @@ mod tests {
         let mut output = Vec::new();
         write_certificate_request(&mut output, &request);
         assert_eq!(output, bytes);
+
+        // A name of an unknown type alone is no server_name.
+        let unknown = extension(0, &[0x00, 0x04, 0x01, 0x00, 0x01, b'a']);
+        let bytes = message(
+            13,
+            &concat(&[&[0], &vector(2, &concat(&[&unknown, &algorithms]))]),
+        );
+        let request = read_certificate_request(&mut bytes.as_slice()).unwrap();
+        assert!(matches!(
+            request.extensions(),
+            [CertificateRequestExtension::SignatureAlgorithms(_)]
+        ));
+        let excess = extension(0, &[0x00, 0x04, 0x01, 0x00, 0x01, b'a', 0]);
+        assert!(matches!(
+            read(&concat(&[&excess, &algorithms])).unwrap_err(),
+            ReadCertificateRequestError::ExtensionExcess {
+                extension: super::CertificateRequestStructuredExtension::ServerName,
+                ..
+            }
+        ));
 
         let error = read(&concat(&[&extension(0, &[0x00, 0x00]), &algorithms])).unwrap_err();
         assert!(matches!(

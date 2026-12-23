@@ -13,7 +13,7 @@ use crate::{
         pre_shared_key::{OfferedPsks, PskBinderEntry, PskIdentity},
     },
     message::{HelloRandom, LegacySessionId, ReadHeaderError},
-    test_support::{VERSIONS, client_hello, client_hello_body, concat, extension, message},
+    test_support::{VERSIONS, client_hello, client_hello_body, concat, extension, message, vector},
     vector::ReadBoundedVectorError,
     version::ProtocolVersion,
 };
@@ -246,6 +246,50 @@ fn opaque_and_unknown_extensions_are_kept() {
         (unknown.extension_type(), *unknown.data()),
         (ExtensionType::new(0x7777), &[5, 6][..])
     );
+}
+
+/// RFC 9846 §9.3: a name of an unknown type is ignored. What follows it in the
+/// block is read.
+#[test]
+fn a_server_name_without_a_host_name_counts_as_absent() {
+    let unknown = [0x01, 0x00, 0x01, b'x'];
+    let host_name = [0x00, 0x00, 0x01, b'a'];
+    for (names, found) in [
+        (unknown.to_vec(), None),
+        (concat(&[&unknown, &host_name]), Some(&b"a"[..])),
+    ] {
+        let bytes = client_hello(&concat(&[&extension(0, &vector(2, &names)), &versions()]));
+        let hello = read(&bytes).unwrap();
+        assert_eq!(hello.server_name().map(|name| *name.host_name()), found);
+        assert_eq!(hello.extensions().len(), 1 + usize::from(found.is_some()));
+    }
+    // It is still an extension after pre_shared_key.
+    let psk = concat(&[
+        &vector(2, &[0, 1, 9, 0, 0, 0, 0]),
+        &vector(2, &[&[32][..], &[0; 32]].concat()),
+    ]);
+    let error = read(&client_hello(&concat(&[
+        &versions(),
+        &extension(41, &psk),
+        &extension(0, &vector(2, &unknown)),
+    ])))
+    .unwrap_err();
+    assert!(matches!(error, ReadClientHelloError::PreSharedKeyNotLast));
+    // Its data is checked all the same.
+    let mut names = vector(2, &unknown);
+    names.push(0);
+    let error = read(&client_hello(&concat(&[
+        &versions(),
+        &extension(0, &names),
+    ])))
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ReadClientHelloError::ExtensionExcess {
+            extension: super::ClientHelloStructuredExtension::ServerName,
+            ..
+        }
+    ));
 }
 
 #[test]

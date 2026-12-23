@@ -1,12 +1,12 @@
 //! The `server_name` extension (RFC 6066 §3).
 //!
 //! In a ClientHello and a CertificateRequest (RFC 9261 §4) its data is a
-//! list of names; host_name is the only name type, and a list may hold at
-//! most one name of each type, so the data is one [`ServerName`]. In
+//! list of names, at most one of each type. host_name is the only type there
+//! is, so the data that is used is one [`ServerName`]. The reader skips names
+//! of other types, and an extension with those alone counts as absent. In
 //! EncryptedExtensions the data is empty.
 
 use crate::{vector::LengthOutOfRangeError, width::Width};
-use snafu::Snafu;
 
 /// The data of a `server_name` extension in a ClientHello or a
 /// CertificateRequest: one host_name.
@@ -43,27 +43,10 @@ impl<C> ServerName<C> {
     }
 }
 
-/// A name of a type other than host_name, whose layout is not known, so the
-/// list cannot be read further.
-///
-/// It is constructed only for another type, so the type is never 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("server name of unknown type {name_type}"))]
-pub struct UnknownNameTypeError {
-    name_type: u8,
-}
-
-impl UnknownNameTypeError {
-    /// The name type.
-    pub const fn name_type(self) -> u8 {
-        self.name_type
-    }
-}
-
 pub mod codec {
     //! Reading and writing `server_name` data.
 
-    use super::{HOST_NAME, ServerName, UnknownNameTypeError};
+    use super::{HOST_NAME, ServerName};
     use crate::{
         alert::AlertDescription,
         source::read_u8,
@@ -76,38 +59,45 @@ pub mod codec {
     use snafu::{ResultExt, Snafu};
 
     /// Reads the data of a `server_name` extension in a ClientHello or a
-    /// CertificateRequest.
+    /// CertificateRequest: its host_name, or `None` if it has only names of
+    /// other types.
     ///
     /// # Errors
     ///
     /// [`ReadServerNameError`].
     pub fn read_server_name<S: Buf + SplitTo>(
         src: &mut S,
-    ) -> Result<ServerName<S>, ReadServerNameError> {
+    ) -> Result<Option<ServerName<S>>, ReadServerNameError> {
         use read_server_name_error::*;
-        let range = 1..=Width::U16.max();
-        let mut list = read_bounded_vector(src, Width::U16, range.clone()).context(ListSnafu)?;
+        let mut list =
+            read_bounded_vector(src, Width::U16, 1..=Width::U16.max()).context(ListSnafu)?;
         let mut host_name = None;
         while list.has_remaining() {
-            let name = read_server_name_entry(&mut list)?;
+            let Some(name) = read_host_name(&mut list)? else {
+                continue;
+            };
             if host_name.replace(name).is_some() {
                 return DuplicateHostNameSnafu.fail();
             }
         }
-        // invariant: the list is not empty, and every name in it is a
-        // host_name.
-        let host_name = host_name.expect("a nonempty list holds a host name");
-        Ok(ServerName { host_name })
+        Ok(host_name.map(|host_name| ServerName { host_name }))
     }
 
-    /// Reads one name of a server name list, which must be a host_name.
-    fn read_server_name_entry<S: Buf + SplitTo>(src: &mut S) -> Result<S, ReadServerNameError> {
+    /// Reads one name of a server name list, and returns it if it is a
+    /// host_name.
+    ///
+    /// The data of every type begins with a 16-bit length (RFC 6066 §3), so a
+    /// name of an unknown type can be skipped. A server ignores what it does
+    /// not know in a ClientHello (RFC 9846 §9.3).
+    fn read_host_name<S: Buf + SplitTo>(src: &mut S) -> Result<Option<S>, ReadServerNameError> {
         use read_server_name_error::*;
         let name_type = read_u8(src).context(NameTypeSnafu)?;
-        if name_type != HOST_NAME {
-            return Err(UnknownNameTypeError { name_type }.into());
-        }
-        read_bounded_vector(src, Width::U16, 1..=Width::U16.max()).context(HostNameSnafu)
+        let is_host_name = name_type == HOST_NAME;
+        // Only a host_name is known not to be empty.
+        let min = usize::from(is_host_name);
+        let name =
+            read_bounded_vector(src, Width::U16, min..=Width::U16.max()).context(HostNameSnafu)?;
+        Ok(is_host_name.then_some(name))
     }
 
     /// Failures that [`read_server_name`] can produce.
@@ -126,14 +116,8 @@ pub mod codec {
             /// The shortfall.
             source: IncompleteError,
         },
-        /// An entry has a name type other than host_name.
-        #[snafu(transparent)]
-        UnknownNameType {
-            /// The type.
-            source: UnknownNameTypeError,
-        },
-        /// A host name could not be read.
-        #[snafu(display("host name read failed"))]
+        /// A host name, or a name of another type to skip, could not be read.
+        #[snafu(display("server name read failed"))]
         HostName {
             /// The failure of reading the name.
             source: ReadBoundedVectorError,
@@ -183,7 +167,7 @@ mod tests {
     use crate::alert::AlertDescription;
     use alloc::vec;
 
-    fn read(mut bytes: &[u8]) -> Result<ServerName<&[u8]>, ReadServerNameError> {
+    fn read(mut bytes: &[u8]) -> Result<Option<ServerName<&[u8]>>, ReadServerNameError> {
         read_server_name(&mut bytes)
     }
 
@@ -217,15 +201,37 @@ mod tests {
         assert_eq!(host_name.alert(), AlertDescription::DECODE_ERROR);
     }
 
-    /// RFC 6066 §3 defines host_name alone and does not say what to do with a
-    /// name of another type. This crate refuses it.
+    /// RFC 6066 §3: the data of every type begins with a 16-bit length, so the
+    /// name of an unknown type is skipped (RFC 9846 §9.3).
     #[test]
-    fn a_name_of_another_type_is_a_decode_error() {
-        let error = read(&[0, 6, 1, 0, 3, b'f', b'o', b'o']).unwrap_err();
-        assert!(matches!(
-            error,
-            ReadServerNameError::UnknownNameType { source } if source.name_type() == 1
-        ));
-        assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
+    fn a_name_of_another_type_is_skipped() {
+        let host_name = [0, 0, 1, b'a'];
+        let other = [1, 0, 2, b'f', b'o'];
+        let empty = [2, 0, 0];
+        for (names, found) in [
+            (&[&other[..], &host_name][..], Some(b"a")),
+            (&[&host_name, &other], Some(b"a")),
+            (&[&empty, &host_name, &other], Some(b"a")),
+            (&[&other, &empty], None),
+        ] {
+            let names = names.concat();
+            let list = [&[0, names.len() as u8][..], &names].concat();
+            let name = read(&list).unwrap();
+            assert_eq!(
+                name.as_ref().map(|name| *name.host_name()),
+                found.map(|name| &name[..]),
+                "{list:?}"
+            );
+        }
+    }
+
+    /// The length of a skipped name is checked like that of a host_name.
+    #[test]
+    fn a_skipped_name_that_does_not_fit_the_list_is_a_decode_error() {
+        for list in [&[0, 2, 1, 0][..], &[0, 4, 1, 0, 2, b'f']] {
+            let error = read(list).unwrap_err();
+            assert!(matches!(error, ReadServerNameError::HostName { .. }));
+            assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
+        }
     }
 }

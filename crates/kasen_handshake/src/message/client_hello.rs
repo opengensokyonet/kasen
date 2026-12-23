@@ -240,7 +240,8 @@ impl<C> ClientHello<C> {
             })
     }
 
-    /// The data of `server_name`, if present.
+    /// The data of `server_name`, if present. The reader takes one without a
+    /// host_name as absent.
     pub fn server_name(&self) -> Option<&ServerName<C>> {
         self.extensions
             .iter()

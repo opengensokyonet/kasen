@@ -91,7 +91,7 @@ fn read_client_hello_body<S: Buf + SplitTo>(
         ) {
             return Err(ReadClientHelloError::ExtensionExcess { extension, source });
         }
-        extensions.push(extension);
+        extensions.extend(extension);
     }
     if !extensions
         .iter()
@@ -114,10 +114,11 @@ fn read_client_hello_body<S: Buf + SplitTo>(
 }
 
 /// Reads the data of the recognized extension `extension` from `data`.
+/// `None` is a `server_name` without a host_name, which counts as absent.
 fn read_extension<B>(
     extension: RestrictedExtension,
     data: &mut B,
-) -> Result<ClientHelloExtension<B>, ReadClientHelloError>
+) -> Result<Option<ClientHelloExtension<B>>, ReadClientHelloError>
 where
     B: Buf + SplitTo,
 {
@@ -132,8 +133,11 @@ where
     use ClientHelloExtension as X;
     use RestrictedExtension as R;
     use read_client_hello_error::*;
-    Ok(match extension {
-        R::ServerName => X::ServerName(read_server_name(data).context(ServerNameSnafu)?),
+    Ok(Some(match extension {
+        R::ServerName => {
+            let name = read_server_name(data).context(ServerNameSnafu)?;
+            return Ok(name.map(X::ServerName));
+        }
         R::SupportedGroups => {
             X::SupportedGroups(read_code_point_list(data).context(SupportedGroupsSnafu)?)
         }
@@ -169,7 +173,7 @@ where
         R::EncryptedClientHello => {
             X::EncryptedClientHello(crate::extension::OpaqueData::read(take_rest(data)))
         }
-    })
+    }))
 }
 
 /// Failures that [`read_client_hello`] can produce.

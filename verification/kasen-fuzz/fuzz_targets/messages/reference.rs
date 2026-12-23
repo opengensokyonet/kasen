@@ -178,15 +178,17 @@ fn extension_data(
     match extension {
         0 if message != In::Ee => {
             // RFC 6066 §3: a list, no two names of one type; host_name is
-            // the only type defined.
+            // the only type defined, and the data of any other begins with a
+            // 16-bit length, so it is ignored (§9.3), also when it repeats.
             let mut list = data.vector(2, 1, U16)?;
-            let mut names = 0;
+            let mut host_names = 0;
             while !list.0.is_empty() {
                 if list.number(1)? != 0 {
-                    return Err(decode("RFC 6066 §3: name type without a known layout"));
+                    list.vector(2, 0, U16)?;
+                    continue;
                 }
-                names += 1;
-                if names == 2 {
+                host_names += 1;
+                if host_names == 2 {
                     broken.push(illegal("RFC 6066 §3: two names of one type"));
                 }
                 list.vector(2, 1, U16)?;
@@ -342,7 +344,46 @@ fn extensions(
     Ok(())
 }
 
-fn client_hello(body: &mut Cursor<'_>, broken: &mut Vec<Rule>) -> Result<(), Rule> {
+/// Rewrites `message`, which ends with the extension block `octets` and breaks
+/// no rule, without the names of unknown types in its server_name, and without
+/// a server_name that has no other.
+fn drop_unknown_names(message: &mut Vec<u8>, octets: &[u8]) -> Result<(), Rule> {
+    let mut kept = Vec::new();
+    let mut block = Cursor(octets);
+    while !block.0.is_empty() {
+        let start = block.0;
+        let extension = block.number(2)?;
+        let mut data = block.vector(2, 0, 0xffff)?;
+        if extension != 0 {
+            kept.extend_from_slice(&start[..start.len() - block.0.len()]);
+            continue;
+        }
+        let mut list = data.vector(2, 1, 0xffff)?;
+        while !list.0.is_empty() {
+            let host_name = list.number(1)? == 0;
+            let name = list.vector(2, 0, 0xffff)?.0;
+            if host_name {
+                let len = name.len();
+                kept.extend_from_slice(&[0, 0]);
+                for field in [len + 5, len + 3] {
+                    kept.extend_from_slice(&(field as u16).to_be_bytes());
+                }
+                kept.push(0);
+                kept.extend_from_slice(&(len as u16).to_be_bytes());
+                kept.extend_from_slice(name);
+            }
+        }
+    }
+    message.truncate(message.len() - octets.len() - 2);
+    message.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+    message.extend_from_slice(&kept);
+    let len = (message.len() - 4) as u32;
+    message[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+    Ok(())
+}
+
+/// Checks a ClientHello and returns its extension block.
+fn client_hello<'a>(body: &mut Cursor<'a>, broken: &mut Vec<Rule>) -> Result<&'a [u8], Rule> {
     if body.number(2)? != 0x0303 {
         broken.push(version("§4.2.2: legacy_version is not 0x0303"));
     }
@@ -357,6 +398,7 @@ fn client_hello(body: &mut Cursor<'_>, broken: &mut Vec<Rule>) -> Result<(), Rul
         return Err(version("§4.2.2: a ClientHello without extensions"));
     }
     let extensions = body.vector(2, 0, 0xffff)?;
+    let octets = extensions.0;
     if !block(extensions, In::Ch, broken)?.contains(&43) {
         broken.push(version("§4.2.2: a ClientHello of an earlier version"));
     } else if compression != [0] {
@@ -364,7 +406,7 @@ fn client_hello(body: &mut Cursor<'_>, broken: &mut Vec<Rule>) -> Result<(), Rul
             "§4.2.2: compression methods are not the null method",
         ));
     }
-    Ok(())
+    Ok(octets)
 }
 
 fn server_hello(body: &mut Cursor<'_>, broken: &mut Vec<Rule>) -> Result<(), Rule> {
@@ -422,9 +464,17 @@ fn certificate(
     Ok(())
 }
 
-/// The message at the start of `input` as `kind`: the octets it must be
-/// written as, or the rules it breaks, at least one.
-pub fn message(kind: Kind, input: &[u8]) -> Result<Vec<u8>, Vec<Rule>> {
+/// A message that breaks no rule.
+pub struct Accepted {
+    /// How many octets it takes.
+    pub len: usize,
+    /// The octets it must be written as.
+    pub written: Vec<u8>,
+}
+
+/// The message at the start of `input` as `kind`, or the rules it breaks, at
+/// least one.
+pub fn message(kind: Kind, input: &[u8]) -> Result<Accepted, Vec<Rule>> {
     let mut broken = Vec::new();
     match decoded(kind, input, &mut broken) {
         Ok(expected) if broken.is_empty() => return Ok(expected),
@@ -434,23 +484,28 @@ pub fn message(kind: Kind, input: &[u8]) -> Result<Vec<u8>, Vec<Rule>> {
     Err(broken)
 }
 
-fn decoded(kind: Kind, input: &[u8], broken: &mut Vec<Rule>) -> Result<Vec<u8>, Rule> {
+fn decoded(kind: Kind, input: &[u8], broken: &mut Vec<Rule>) -> Result<Accepted, Rule> {
     let mut input = Cursor(input);
     let start = input.0;
     if input.number(1)? != usize::from(kind.handshake_type()) {
         return Err(unexpected("§4: a message of another type"));
     }
     let mut body = input.vector(3, 0, 0xff_ffff)?;
-    let mut expected = start[..start.len() - input.0.len()].to_vec();
+    let len = start.len() - input.0.len();
+    let mut written = start[..len].to_vec();
+    // The block at the message's end that may have a list of server names.
+    let mut names_in = None;
     match kind {
-        Kind::ClientHello => client_hello(&mut body, broken)?,
+        Kind::ClientHello => names_in = Some(client_hello(&mut body, broken)?),
         Kind::ServerHello => server_hello(&mut body, broken)?,
         Kind::EncryptedExtensions => {
             block(body.vector(2, 0, 0xffff)?, In::Ee, broken)?;
         }
         Kind::CertificateRequest => {
             body.vector(1, 0, 255)?;
-            if !block(body.vector(2, 0, 0xffff)?, In::Cr, broken)?.contains(&13) {
+            let extensions = body.vector(2, 0, 0xffff)?;
+            names_in = Some(extensions.0);
+            if !block(extensions, In::Cr, broken)?.contains(&13) {
                 broken.push(missing("§4.4.2: signature_algorithms is absent"));
             }
         }
@@ -466,7 +521,7 @@ fn decoded(kind: Kind, input: &[u8], broken: &mut Vec<Rule>) -> Result<Vec<u8>, 
             body.vector(1, 0, 255)?;
             body.vector(2, 1, 0xffff)?;
             block(body.vector(2, 0, 0xffff)?, In::Nst, broken)?;
-            expected[4..8].copy_from_slice(&(lifetime.min(604_800) as u32).to_be_bytes());
+            written[4..8].copy_from_slice(&(lifetime.min(604_800) as u32).to_be_bytes());
         }
         Kind::FinishedSha256 => {
             body.take(32)?;
@@ -479,5 +534,10 @@ fn decoded(kind: Kind, input: &[u8], broken: &mut Vec<Rule>) -> Result<Vec<u8>, 
         }
     }
     body.end()?;
-    Ok(expected)
+    if broken.is_empty()
+        && let Some(octets) = names_in
+    {
+        drop_unknown_names(&mut written, octets)?;
+    }
+    Ok(Accepted { len, written })
 }

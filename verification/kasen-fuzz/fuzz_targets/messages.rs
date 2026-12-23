@@ -16,7 +16,8 @@
 //!   RFC 8446, unless another RFC is named);
 //! - an accepted message takes exactly its header and body from the source,
 //!   is written back to the same octets (but for a ticket_lifetime above
-//!   seven days, which reads as seven days, §4.7.1), states that length in
+//!   seven days, which reads as seven days, §4.7.1, and server names of
+//!   unknown types, which are left out, §9.3), states that length in
 //!   `encoded_len`, reads back as the same value, and its fields are accepted
 //!   by the constructor of the message.
 #![no_main]
@@ -75,13 +76,13 @@ fn check<T, E>(
         }
         (result, expected) => panic!(
             "{kind:?}: the reader gives {result:?}, the reference {:?}",
-            expected.map(|bytes| bytes.len())
+            expected.map(|expected| expected.len)
         ),
     };
-    assert_eq!(message.len() - source.len(), expected.len(), "{value:?}");
+    assert_eq!(message.len() - source.len(), expected.len, "{value:?}");
     let mut written = Vec::new();
     write(&mut written, &value);
-    assert_eq!(written, expected, "{value:?}");
+    assert_eq!(written, expected.written, "{value:?}");
     assert_eq!(encoded_len(&value), written.len(), "{value:?}");
     let mut again = Bytes::from(written);
     let second = read(&mut again).expect("the written message reads");
