@@ -22,7 +22,7 @@ use kasen_handshake::{
             encrypted_extensions::{
                 CheckEncryptedExtensionsError as EeError, ServerAuthentication,
             },
-            new_session_ticket::check_post_handshake_message,
+            new_session_ticket::{CheckPostHandshakeMessageError, check_post_handshake_message},
             server_hello::{
                 AcceptedServerHello, CheckReplyError, CheckRetriedServerHelloError as RetriedError,
                 HelloFieldError, RetryRequestError, SentRetryClientHello, ServerHelloError,
@@ -36,19 +36,24 @@ use kasen_handshake::{
     extension::{
         ExtensionType, OpaqueData,
         alpn::{ProtocolName, ProtocolNameList},
+        early_data::MaxEarlyDataSize,
     },
+    handshake::ProtocolViolationError,
     message::{
         HandshakeMessage, MessageLimit, MessageLimits,
         certificate::CertificateEntry,
         codec::ReadHandshakeMessageHostExt as _,
         new_session_ticket::{
-            NewSessionTicket, TicketLifetime, TicketNonce, codec::write_new_session_ticket,
+            NewSessionTicket, NewSessionTicketExtension, TicketLifetime, TicketNonce,
+            codec::write_new_session_ticket,
         },
     },
     schedule::{CertificateVerifyError, ResumptionPsk},
     verify::{CertificateVerifier, SubjectPublicKey},
 };
-use nitori_crypto::{KeyExchange as _, NamedGroup, Secret, SignatureScheme, SignatureVerify as _};
+use nitori_crypto::{
+    CompleteError, KeyExchange as _, NamedGroup, Secret, SignatureScheme, SignatureVerify as _,
+};
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_sync::MutexSynchronization;
 
@@ -100,6 +105,7 @@ const AES_128: u16 = 0x1301;
 const AES_256: u16 = 0x1302;
 const CHACHA20: u16 = 0x1303;
 const SECP256R1: u16 = 0x0017;
+const SECP384R1: u16 = 0x0018;
 const X25519: u16 = 0x001d;
 
 const RETRY_RANDOM: [u8; 32] = [
@@ -192,17 +198,29 @@ fn sent_after(
     offered: &'static [u8],
     early_data: bool,
 ) -> ClientHelloToSend<AwsLcBackend> {
-    let backend = AwsLcBackend;
-    let group = |group| backend.named_group(group).unwrap();
     let suites = [
         CipherSuite::TLS_AES_128_GCM_SHA256,
         CipherSuite::TLS_AES_256_GCM_SHA384,
         CipherSuite::TLS_CHACHA20_POLY1305_SHA256,
     ];
+    sent_with(&suites, age, ticket, offered, early_data)
+}
+
+/// [`sent_after`], offering `suites`.
+fn sent_with(
+    suites: &[CipherSuite],
+    age: Duration,
+    ticket: bool,
+    offered: &'static [u8],
+    early_data: bool,
+) -> ClientHelloToSend<AwsLcBackend> {
+    let backend = AwsLcBackend;
+    let group = |group| backend.named_group(group).unwrap();
     let offer = Offer::new(
         suites
-            .map(|suite| SupportedSuite::new(&backend, suite).unwrap())
-            .to_vec(),
+            .iter()
+            .map(|&suite| SupportedSuite::new(&backend, suite).unwrap())
+            .collect(),
         vec![group(NamedGroup::X25519), group(NamedGroup::SECP256R1)],
         vec![group(NamedGroup::X25519)],
         vec![backend.signature_scheme(SignatureScheme::ED25519).unwrap()],
@@ -526,5 +544,164 @@ fn a_certificate_verify_of_an_unoffered_scheme_is_refused() {
         ServerSignatureError::CertificateVerify {
             source: CertificateVerifyError::Signature { .. }
         }
+    ));
+}
+
+/// RFC 9846 §4.2.3, §4.2.4: a suite the client supports but did not offer.
+#[test]
+fn a_suite_that_was_not_offered_is_refused() {
+    let error = |reply| {
+        let suites = [
+            CipherSuite::TLS_AES_128_GCM_SHA256,
+            CipherSuite::TLS_AES_256_GCM_SHA384,
+        ];
+        let sent = sent_with(&suites, Duration::ZERO, false, b"h3", false).sent;
+        sent.check_reply(&reply).err().unwrap()
+    };
+    let server_hello = error(hello(CHACHA20, false));
+    assert!(matches!(
+        server_hello,
+        CheckReplyError::ServerHello {
+            source: ServerHelloError::Field {
+                source: HelloFieldError::UnofferedSuite { .. }
+            }
+        }
+    ));
+    assert_eq!(server_hello.alert(), AlertDescription::ILLEGAL_PARAMETER);
+    let request = error(retry(CHACHA20, Some(SECP256R1), false));
+    assert!(matches!(
+        request,
+        CheckReplyError::HelloRetryRequest {
+            source: RetryRequestError::Field {
+                source: HelloFieldError::UnofferedSuite { .. }
+            }
+        }
+    ));
+    assert_eq!(request.alert(), AlertDescription::ILLEGAL_PARAMETER);
+}
+
+/// The client offers PSKs with (EC)DHE only, so a ServerHello needs a share
+/// with a PSK and without one.
+#[test]
+fn a_server_hello_without_a_share_is_refused() {
+    let without = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4])]);
+    assert!(matches!(
+        reply_error(false, without),
+        CheckReplyError::ServerHello {
+            source: ServerHelloError::MissingServerShare
+        }
+    ));
+    let with_psk = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4]), (41, &[0, 0])]);
+    let error = reply_error(true, with_psk);
+    assert!(matches!(
+        error,
+        CheckReplyError::ServerHello {
+            source: ServerHelloError::MissingServerShare
+        }
+    ));
+    // RFC 9846 §4.3.11 names the alert.
+    assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+}
+
+/// RFC 9846 §4.3.8: the server's share is of the group of a share of the
+/// client, not only of a group it listed.
+#[test]
+fn a_server_share_of_a_group_without_a_client_share_is_refused() {
+    let mut share = vec![0, 0x17, 0, 65, 4];
+    share.resize(4 + 65, 1);
+    let reply = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4]), (51, &share)]);
+    let error = reply_error(false, reply);
+    assert!(matches!(
+        error,
+        CheckReplyError::ServerHello {
+            source: ServerHelloError::UnsharedGroup {
+                group: NamedGroup::SECP256R1
+            }
+        }
+    ));
+    assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+}
+
+/// RFC 9846 §7.4.2, §4.3.8.2: an X25519 share that gives a shared secret of
+/// zeros, and one that is not 32 bytes long. Both are well formed but
+/// invalid, which calls for illegal_parameter (§6).
+#[test]
+fn an_invalid_server_share_is_refused() {
+    let zeros = [&[0, 0x1d, 0, 32][..], &[0; 32]].concat();
+    let short = [&[0, 0x1d, 0, 16][..], &[9; 16]].concat();
+    for share in [zeros, short] {
+        let reply = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4]), (51, &share)]);
+        let error = reply_error(false, reply);
+        assert!(matches!(
+            error,
+            CheckReplyError::ServerHello {
+                source: ServerHelloError::KeyExchange {
+                    source: CompleteError::InvalidPeerShare { .. }
+                }
+            }
+        ));
+        assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+    }
+}
+
+/// RFC 9846 §4.3.11: the client offered one PSK, of index 0.
+#[test]
+fn a_psk_index_out_of_range_is_refused() {
+    let mut share = vec![0, 0x1d, 0, 32, 9];
+    share.resize(4 + 32, 0);
+    let extensions: [(u16, &[u8]); 3] = [(43, &[3, 4]), (51, &share), (41, &[0, 1])];
+    let error = reply_error(true, server_hello([1; 32], &[], AES_128, &extensions));
+    assert!(matches!(
+        error,
+        CheckReplyError::ServerHello {
+            source: ServerHelloError::Psk { .. }
+        }
+    ));
+    assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+}
+
+/// RFC 9846 §4.3.8: a HelloRetryRequest asks for a group of the client's
+/// supported_groups.
+#[test]
+fn a_retry_request_for_a_group_that_was_not_offered_is_refused() {
+    let error = reply_error(false, retry(AES_128, Some(SECP384R1), false));
+    assert!(matches!(
+        error,
+        CheckReplyError::HelloRetryRequest {
+            source: RetryRequestError::RetryGroup {
+                group: NamedGroup::SECP384R1
+            }
+        }
+    ));
+    assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+}
+
+/// RFC 9001 §4.6.1 excepts no ticket: max_early_data_size is checked also in
+/// one that is discarded.
+#[test]
+fn a_discarded_ticket_with_another_early_data_size_is_a_protocol_violation() {
+    let check = |size| {
+        let ticket = NewSessionTicket::new(
+            TicketLifetime::new(0).unwrap(),
+            0,
+            TicketNonce::new(Bytes::from_static(b"nonce")).unwrap(),
+            Bytes::from_static(b"ticket"),
+            vec![NewSessionTicketExtension::EarlyData(size)],
+        )
+        .unwrap();
+        let mut encoded = Vec::new();
+        write_new_session_ticket(&mut encoded, &ticket);
+        let message = encoded
+            .as_slice()
+            .sync_read_handshake_message_unpin(MessageLimits::default(), None)
+            .unwrap();
+        check_post_handshake_message(&message)
+    };
+    assert!(matches!(check(MaxEarlyDataSize::QUIC), Ok(None)));
+    assert!(matches!(
+        check(MaxEarlyDataSize::new(1024)),
+        Err(CheckPostHandshakeMessageError::Violation {
+            source: ProtocolViolationError::MaxEarlyDataSize { .. }
+        })
     ));
 }
