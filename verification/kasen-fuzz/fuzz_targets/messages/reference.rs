@@ -350,17 +350,20 @@ fn client_hello(body: &mut Cursor<'_>, broken: &mut Vec<Rule>) -> Result<(), Rul
     body.vector(1, 0, 32)?;
     Cursor::code_points(2, body, 0xfffe)?;
     let compression = body.vector(1, 1, 255)?.0;
-    // A ClientHello that ends here is one of an earlier version, which may
-    // offer other compression methods (§4.2.2, Appendix E.2).
+    // Without supported_versions, or a block at all, this is a ClientHello of
+    // an earlier version. It may have a block too short for the bound of TLS
+    // 1.3, and offer other compression methods (§4.2.2, Appendix E.2).
     if body.0.is_empty() {
         return Err(version("§4.2.2: a ClientHello without extensions"));
     }
-    if compression != [0] {
+    let extensions = body.vector(2, 0, 0xffff)?;
+    if !block(extensions, In::Ch, broken)?.contains(&43) {
+        broken.push(version("§4.2.2: a ClientHello of an earlier version"));
+    } else if compression != [0] {
         broken.push(illegal(
             "§4.2.2: compression methods are not the null method",
         ));
     }
-    block(body.vector(2, 7, 0xffff)?, In::Ch, broken)?;
     Ok(())
 }
 
