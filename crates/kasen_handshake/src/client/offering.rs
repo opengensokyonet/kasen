@@ -314,22 +314,27 @@ impl<Y: Synchronization, S: BuildHasher + Default> PreferenceOffering<Y, S> {
     /// Offers `suites` and `groups`, most preferred first, with key shares
     /// for `key_share_groups`, in the order of `groups` whatever theirs is.
     ///
-    /// A group listed twice in `groups` is not refused here: each offer fails
-    /// with [`InvalidOfferError::DuplicateGroup`] when the backend supports it.
-    ///
     /// # Errors
     ///
-    /// [`KeyShareNotListedError`] for a key share group that is not in `groups`.
+    /// [`InvalidPreferenceOfferingError`] when `groups` lists a group more than
+    /// once, or lacks one of `key_share_groups`, whether or not a backend
+    /// supports it.
     pub fn new(
         suites: Vec<CipherSuite>,
         groups: Vec<NamedGroup>,
         key_share_groups: Vec<NamedGroup>,
-    ) -> Result<Self, KeyShareNotListedError> {
-        if let Some(&group) = key_share_groups
-            .iter()
-            .find(|group| !groups.contains(group))
-        {
-            return Err(KeyShareNotListedError { group });
+    ) -> Result<Self, InvalidPreferenceOfferingError> {
+        for (index, &group) in groups.iter().enumerate() {
+            ensure!(
+                !groups[..index].contains(&group),
+                invalid_preference_offering::DuplicateGroupSnafu { group }
+            );
+        }
+        for &group in &key_share_groups {
+            ensure!(
+                groups.contains(&group),
+                invalid_preference_offering::KeyShareNotListedSnafu { group }
+            );
         }
         Ok(Self {
             suites,
@@ -346,18 +351,23 @@ impl<Y: Synchronization, S: BuildHasher> PreferenceOffering<Y, S> {
     }
 }
 
-/// A key share group of a [`PreferenceOffering`] is not among its groups.
+/// Failures of [`PreferenceOffering::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("key share group {group:?} is not among the offered groups"))]
-pub struct KeyShareNotListedError {
-    group: NamedGroup,
-}
-
-impl KeyShareNotListedError {
-    /// The group.
-    pub fn group(self) -> NamedGroup {
-        self.group
-    }
+#[snafu(module(invalid_preference_offering), visibility(pub(crate)))]
+pub enum InvalidPreferenceOfferingError {
+    /// A group is listed more than once, which no offer may do
+    /// (RFC 9846 §4.3.7).
+    #[snafu(display("key exchange group {group:?} is configured more than once"))]
+    DuplicateGroup {
+        /// The group.
+        group: NamedGroup,
+    },
+    /// A key share group is not among the groups.
+    #[snafu(display("key share group {group:?} is not among the configured groups"))]
+    KeyShareNotListed {
+        /// The group.
+        group: NamedGroup,
+    },
 }
 
 impl<C, Y, S> Offering<C> for PreferenceOffering<Y, S>
@@ -455,7 +465,7 @@ impl<C, Y: Synchronization, S: BuildHasher> OfferAttempt<C> for PreferenceAttemp
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidOfferError, KeyShareNotListedError, Offer, OfferAttempt, Offering,
+        InvalidOfferError, InvalidPreferenceOfferingError, Offer, OfferAttempt, Offering,
         PreferenceOffering, VerifierSupport,
     };
     use crate::{
@@ -571,7 +581,7 @@ mod tests {
                 vec![NamedGroup::SECP256R1]
             )
             .unwrap_err(),
-            KeyShareNotListedError {
+            InvalidPreferenceOfferingError::KeyShareNotListed {
                 group: NamedGroup::SECP256R1
             }
         );
@@ -707,24 +717,31 @@ mod tests {
     }
 
     #[test]
-    fn preferred_groups_order_the_key_shares_and_fail_each_offer_when_repeated() {
-        let target = ServerTarget::from_host_name("example.com").unwrap();
-        let offer = |groups: &[_], shares: &[_]| {
-            Preferences::new(
-                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
-                groups.to_vec(),
-                shares.to_vec(),
-            )
-            .unwrap()
-            .offer(&AwsLcBackend, &target, &verifier())
-            .map(|(offer, _)| offer)
-        };
+    fn preferred_groups_order_the_key_shares() {
         let [x25519, p256] = [NamedGroup::X25519, NamedGroup::SECP256R1];
-        let ordered = offer(&[x25519, p256], &[p256, x25519]).unwrap();
-        assert_eq!(algorithms(ordered.key_share_groups()), [x25519, p256]);
-        assert_eq!(
-            offer(&[x25519, p256, x25519], &[p256]).unwrap_err(),
-            InvalidOfferError::DuplicateGroup { group: x25519 }
-        );
+        let offering = Preferences::new(
+            vec![CipherSuite::TLS_AES_128_GCM_SHA256],
+            vec![x25519, p256],
+            vec![p256, x25519, p256],
+        )
+        .unwrap();
+        let target = ServerTarget::from_host_name("example.com").unwrap();
+        let (offer, _) = offering.offer(&AwsLcBackend, &target, &verifier()).unwrap();
+        assert_eq!(algorithms(offer.key_share_groups()), [x25519, p256]);
+    }
+
+    #[test]
+    fn a_group_is_configured_once_even_when_no_backend_supports_it() {
+        for group in [NamedGroup::X25519, NamedGroup::new(0x9999)] {
+            assert_eq!(
+                Preferences::new(
+                    vec![CipherSuite::TLS_AES_128_GCM_SHA256],
+                    vec![group, NamedGroup::SECP256R1, group],
+                    vec![NamedGroup::SECP256R1],
+                )
+                .unwrap_err(),
+                InvalidPreferenceOfferingError::DuplicateGroup { group }
+            );
+        }
     }
 }
