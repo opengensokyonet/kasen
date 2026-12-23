@@ -247,3 +247,56 @@ pub mod codec {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ProtocolName, ProtocolNameList,
+        codec::{ReadProtocolNameListError, read_protocol_name_list, write_protocol_name_list},
+    };
+    use crate::alert::AlertDescription;
+    use alloc::{vec, vec::Vec};
+
+    fn read(mut bytes: &[u8]) -> Result<ProtocolNameList<&[u8]>, ReadProtocolNameListError> {
+        read_protocol_name_list(&mut bytes)
+    }
+
+    /// RFC 7301 §3.1.
+    #[test]
+    fn a_protocol_name_has_1_to_255_bytes_and_a_list_one_name() {
+        for (len, fits) in [(0, false), (1, true), (255, true), (256, false)] {
+            assert_eq!(ProtocolName::new(vec![b'a'; len]).is_ok(), fits, "{len}");
+        }
+        assert!(ProtocolNameList::<&[u8]>::new(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_protocol_name_list_reads_and_writes_back() {
+        let list = ProtocolNameList::new(vec![
+            ProtocolName::new(&b"h3"[..]).unwrap(),
+            ProtocolName::new(&b"h3-29"[..]).unwrap(),
+        ])
+        .unwrap();
+        let mut encoded = Vec::new();
+        write_protocol_name_list(&mut encoded, &list);
+        assert_eq!(encoded, b"\x00\x09\x02h3\x05h3-29");
+        assert_eq!(encoded.len(), list.encoded_len());
+        assert_eq!(read(&encoded).unwrap(), list);
+    }
+
+    /// RFC 7301 §3.1: neither the list nor a name in it is empty, and no name
+    /// is truncated.
+    #[test]
+    fn an_empty_or_truncated_name_is_a_decode_error() {
+        for bytes in [
+            &[0, 0][..],
+            &[0, 1, 0],
+            &[0, 2, 0, 0],
+            &[0, 4, 2, b'h', b'3', 0],
+            &[0, 3, 5, b'h', b'3'],
+        ] {
+            let error = read(bytes).unwrap_err();
+            assert_eq!(error.alert(), AlertDescription::DECODE_ERROR, "{bytes:?}");
+        }
+    }
+}

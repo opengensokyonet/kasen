@@ -204,6 +204,22 @@ fn extension_data_is_checked() {
             source: ReadCodePointListError::Items { .. }
         }
     ));
+
+    // The alert is that of the extension: a second host_name (RFC 6066 §3)
+    // and an empty protocol name (RFC 7301 §3.1).
+    let names = [0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b'];
+    let bytes = client_hello(&concat(&[&versions(), &extension(0, &names)]));
+    let error = read(&bytes).unwrap_err();
+    assert!(matches!(error, ReadClientHelloError::ServerName { .. }));
+    assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+    let protocols = [0, 4, 2, b'h', b'3', 0];
+    let bytes = client_hello(&concat(&[&versions(), &extension(16, &protocols)]));
+    let error = read(&bytes).unwrap_err();
+    assert!(matches!(
+        error,
+        ReadClientHelloError::ApplicationLayerProtocolNegotiation { .. }
+    ));
+    assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
 }
 
 #[test]

@@ -173,3 +173,59 @@ pub mod codec {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ServerName,
+        codec::{ReadServerNameError, read_server_name},
+    };
+    use crate::alert::AlertDescription;
+    use alloc::vec;
+
+    fn read(mut bytes: &[u8]) -> Result<ServerName<&[u8]>, ReadServerNameError> {
+        read_server_name(&mut bytes)
+    }
+
+    /// With its type and the lengths of it and of the list, 5 bytes, the name
+    /// fits an extension of 65535 bytes.
+    #[test]
+    fn a_host_name_has_1_to_65530_bytes() {
+        for (len, fits) in [(0, false), (1, true), (65_530, true), (65_531, false)] {
+            assert_eq!(ServerName::new(vec![b'a'; len]).is_ok(), fits, "{len}");
+        }
+    }
+
+    /// RFC 6066 §3: a list holds one name of a type at most. A second one is
+    /// well formed but invalid, which calls for illegal_parameter
+    /// (RFC 9846 §6).
+    #[test]
+    fn a_second_host_name_fails_with_illegal_parameter() {
+        let error = read(&[0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b']).unwrap_err();
+        assert!(matches!(error, ReadServerNameError::DuplicateHostName));
+        assert_eq!(error.alert(), AlertDescription::ILLEGAL_PARAMETER);
+    }
+
+    /// RFC 6066 §3: neither the list nor a host_name is empty.
+    #[test]
+    fn an_empty_list_or_host_name_is_a_decode_error() {
+        let list = read(&[0, 0]).unwrap_err();
+        assert!(matches!(list, ReadServerNameError::List { .. }));
+        assert_eq!(list.alert(), AlertDescription::DECODE_ERROR);
+        let host_name = read(&[0, 3, 0, 0, 0]).unwrap_err();
+        assert!(matches!(host_name, ReadServerNameError::HostName { .. }));
+        assert_eq!(host_name.alert(), AlertDescription::DECODE_ERROR);
+    }
+
+    /// RFC 6066 §3 defines host_name alone and does not say what to do with a
+    /// name of another type. This crate refuses it.
+    #[test]
+    fn a_name_of_another_type_is_a_decode_error() {
+        let error = read(&[0, 6, 1, 0, 3, b'f', b'o', b'o']).unwrap_err();
+        assert!(matches!(
+            error,
+            ReadServerNameError::UnknownNameType { source } if source.name_type() == 1
+        ));
+        assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
+    }
+}

@@ -146,6 +146,8 @@ mod tests {
         assert_eq!(suite.hash().algorithm(), HashAlgorithm::Sha384);
         assert_eq!(suite.aead(), AeadAlgorithm::Aes256Gcm);
         assert!(SupportedSuite::new(&backend, CipherSuite::TLS_AES_128_CCM_SHA256).is_none());
+        // It has no header protection in QUIC (RFC 9001 §5.3).
+        assert!(SupportedSuite::new(&backend, CipherSuite::TLS_AES_128_CCM_8_SHA256).is_none());
         assert!(SupportedSuite::new(&backend, CipherSuite::new(0x1306)).is_none());
     }
 }
