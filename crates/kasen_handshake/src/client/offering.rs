@@ -22,7 +22,7 @@ use core::{fmt, hash::BuildHasher};
 use hashbrown::HashMap;
 use nitori_crypto::{Hash, KeyExchange, NamedGroup, SignatureScheme, SignatureVerify, Supported};
 use nitori_sync::{SharedState as _, Synchronization};
-use snafu::{ResultExt, Snafu, ensure};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
 
 /// What a certificate verifier accepts, which the ClientHello states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,7 +58,7 @@ impl VerifierSupport {
 
 /// What one ClientHello offers, every item supported by the backend `C`.
 ///
-/// The groups with a key share are among the listed groups.
+/// The groups with a key share are among the listed groups, in their order.
 pub struct Offer<C> {
     suites: Vec<SupportedSuite<C>>,
     groups: Vec<Supported<C, NamedGroup>>,
@@ -75,8 +75,9 @@ impl<C> Offer<C> {
     /// # Errors
     ///
     /// [`InvalidOfferError`] when a list a ClientHello cannot send empty is
-    /// empty, a list is too long for the ClientHello, or a key share is not of
-    /// a listed group or not the only one of its group.
+    /// empty, a list is too long for the ClientHello, a key share is not of a
+    /// listed group or not the only one of its group, or the key shares are not
+    /// in the order of the groups.
     pub fn new(
         suites: Vec<SupportedSuite<C>>,
         groups: Vec<Supported<C, NamedGroup>>,
@@ -92,13 +93,19 @@ impl<C> Offer<C> {
         CodePointList::<NamedGroup>::check_count(groups.len()).context(TooManyGroupsSnafu)?;
         CodePointList::<SignatureScheme>::check_count(signature_schemes.len())
             .context(TooManySignatureSchemesSnafu)?;
+        let mut previous = None;
         for (index, share) in key_share_groups.iter().enumerate() {
             let group = share.algorithm();
-            ensure!(groups.contains(share), KeyShareNotListedSnafu { group });
+            let position = groups
+                .iter()
+                .position(|offered| offered == share)
+                .context(KeyShareNotListedSnafu { group })?;
             ensure!(
                 !key_share_groups[..index].contains(share),
                 DuplicateKeyShareSnafu { group }
             );
+            ensure!(previous < Some(position), KeyShareOrderSnafu { group });
+            previous = Some(position);
         }
         Ok(Self {
             suites,
@@ -120,7 +127,7 @@ impl<C> Offer<C> {
     }
 
     /// The groups that carry a key share, a subset of
-    /// [`groups`](Self::groups).
+    /// [`groups`](Self::groups) in the same order.
     pub fn key_share_groups(&self) -> &[Supported<C, NamedGroup>] {
         &self.key_share_groups
     }
@@ -195,6 +202,13 @@ pub enum InvalidOfferError {
     #[snafu(display("more than one key share of {group:?}"))]
     DuplicateKeyShare {
         /// The group.
+        group: NamedGroup,
+    },
+    /// The key shares are not in the order of the offered groups
+    /// (RFC 9846 §4.3.8).
+    #[snafu(display("key share of {group:?} after one of a less preferred group"))]
+    KeyShareOrder {
+        /// The group of the first key share out of order.
         group: NamedGroup,
     },
 }
@@ -589,6 +603,48 @@ mod tests {
             panic!("{error:?}");
         };
         assert_eq!((source.length(), source.max()), (65_534, 65_532));
+    }
+
+    // RFC 9846 §4.3.8: the key shares may leave groups out, the most preferred
+    // one too, but not change their order.
+    #[test]
+    fn key_shares_are_in_the_order_of_the_offered_groups() {
+        let backend = AwsLcBackend;
+        let suite = SupportedSuite::new(&backend, CipherSuite::TLS_AES_128_GCM_SHA256).unwrap();
+        let scheme = backend.signature_scheme(SignatureScheme::ED25519).unwrap();
+        let [x25519, p256, p384] = [
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+            NamedGroup::SECP384R1,
+        ]
+        .map(|group| backend.named_group(group).unwrap());
+        let offer = |shares: &[_]| {
+            Offer::new(
+                vec![suite],
+                vec![x25519, p256, p384],
+                shares.to_vec(),
+                vec![scheme],
+                false,
+            )
+        };
+        for shares in [
+            &[x25519, p256, p384][..],
+            &[x25519, p384],
+            &[p256, p384],
+            &[p384],
+            &[],
+        ] {
+            assert_eq!(offer(shares).unwrap().key_share_groups(), shares);
+        }
+        for (shares, group) in [
+            (&[p256, x25519][..], NamedGroup::X25519),
+            (&[x25519, p384, p256], NamedGroup::SECP256R1),
+        ] {
+            assert_eq!(
+                offer(shares).unwrap_err(),
+                InvalidOfferError::KeyShareOrder { group }
+            );
+        }
     }
 
     #[test]
