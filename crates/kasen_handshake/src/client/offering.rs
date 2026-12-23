@@ -75,9 +75,9 @@ impl<C> Offer<C> {
     /// # Errors
     ///
     /// [`InvalidOfferError`] when a list a ClientHello cannot send empty is
-    /// empty, a list is too long for the ClientHello, a key share is not of a
-    /// listed group or not the only one of its group, or the key shares are not
-    /// in the order of the groups.
+    /// empty, a list is too long for the ClientHello, a group is listed twice,
+    /// a key share is not of a listed group or not the only one of its group,
+    /// or the key shares are not in the order of the groups.
     pub fn new(
         suites: Vec<SupportedSuite<C>>,
         groups: Vec<Supported<C, NamedGroup>>,
@@ -93,6 +93,14 @@ impl<C> Offer<C> {
         CodePointList::<NamedGroup>::check_count(groups.len()).context(TooManyGroupsSnafu)?;
         CodePointList::<SignatureScheme>::check_count(signature_schemes.len())
             .context(TooManySignatureSchemesSnafu)?;
+        for (index, group) in groups.iter().enumerate() {
+            ensure!(
+                !groups[..index].contains(group),
+                DuplicateGroupSnafu {
+                    group: group.algorithm()
+                }
+            );
+        }
         let mut previous = None;
         for (index, share) in key_share_groups.iter().enumerate() {
             let group = share.algorithm();
@@ -191,6 +199,12 @@ pub enum InvalidOfferError {
         /// The length of the list in bytes.
         source: LengthOutOfRangeError,
     },
+    /// A group is listed more than once (RFC 9846 §4.3.7).
+    #[snafu(display("key exchange group {group:?} is offered more than once"))]
+    DuplicateGroup {
+        /// The group.
+        group: NamedGroup,
+    },
     /// A key share is of a group the offer does not list
     /// (RFC 9846 §4.3.8).
     #[snafu(display("key share of {group:?}, which is not offered"))]
@@ -229,8 +243,8 @@ pub trait Offering<C> {
     ///
     /// # Errors
     ///
-    /// [`InvalidOfferError`] when the backend and the verifier leave nothing to
-    /// offer.
+    /// [`InvalidOfferError`] when what the implementation, the backend and the
+    /// verifier leave to offer is no valid [`Offer`], such as none at all.
     fn offer(
         &self,
         backend: &C,
@@ -298,7 +312,10 @@ impl<Y: Synchronization, S> PreferenceOffering<Y, S> {
 
 impl<Y: Synchronization, S: BuildHasher + Default> PreferenceOffering<Y, S> {
     /// Offers `suites` and `groups`, most preferred first, with key shares
-    /// for `key_share_groups`.
+    /// for `key_share_groups`, in the order of `groups` whatever theirs is.
+    ///
+    /// A group listed twice in `groups` is not refused here: each offer fails
+    /// with [`InvalidOfferError::DuplicateGroup`] when the backend supports it.
     ///
     /// # Errors
     ///
@@ -605,6 +622,32 @@ mod tests {
         assert_eq!((source.length(), source.max()), (65_534, 65_532));
     }
 
+    // RFC 9846 §4.3.7. The order of the key shares is told by the groups', so
+    // the repeated group is reported first.
+    #[test]
+    fn a_group_is_offered_once() {
+        let backend = AwsLcBackend;
+        let suite = SupportedSuite::new(&backend, CipherSuite::TLS_AES_128_GCM_SHA256).unwrap();
+        let scheme = backend.signature_scheme(SignatureScheme::ED25519).unwrap();
+        let [x25519, p256] = [NamedGroup::X25519, NamedGroup::SECP256R1]
+            .map(|group| backend.named_group(group).unwrap());
+        for shares in [&[][..], &[x25519], &[p256, x25519]] {
+            let offer = Offer::new(
+                vec![suite],
+                vec![x25519, p256, x25519],
+                shares.to_vec(),
+                vec![scheme],
+                false,
+            );
+            assert_eq!(
+                offer.unwrap_err(),
+                InvalidOfferError::DuplicateGroup {
+                    group: NamedGroup::X25519
+                }
+            );
+        }
+    }
+
     // RFC 9846 §4.3.8: the key shares may leave groups out, the most preferred
     // one too, but not change their order.
     #[test]
@@ -660,6 +703,28 @@ mod tests {
         assert_eq!(
             algorithms(offer.key_share_groups()),
             [NamedGroup::SECP384R1]
+        );
+    }
+
+    #[test]
+    fn preferred_groups_order_the_key_shares_and_fail_each_offer_when_repeated() {
+        let target = ServerTarget::from_host_name("example.com").unwrap();
+        let offer = |groups: &[_], shares: &[_]| {
+            Preferences::new(
+                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
+                groups.to_vec(),
+                shares.to_vec(),
+            )
+            .unwrap()
+            .offer(&AwsLcBackend, &target, &verifier())
+            .map(|(offer, _)| offer)
+        };
+        let [x25519, p256] = [NamedGroup::X25519, NamedGroup::SECP256R1];
+        let ordered = offer(&[x25519, p256], &[p256, x25519]).unwrap();
+        assert_eq!(algorithms(ordered.key_share_groups()), [x25519, p256]);
+        assert_eq!(
+            offer(&[x25519, p256, x25519], &[p256]).unwrap_err(),
+            InvalidOfferError::DuplicateGroup { group: x25519 }
         );
     }
 }
