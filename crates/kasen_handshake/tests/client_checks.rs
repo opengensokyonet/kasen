@@ -585,18 +585,21 @@ fn a_suite_that_was_not_offered_is_refused() {
 #[test]
 fn a_server_hello_without_a_share_is_refused() {
     let without = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4])]);
+    let error = reply_error(false, without);
     assert!(matches!(
-        reply_error(false, without),
+        error,
         CheckReplyError::ServerHello {
             source: ServerHelloError::MissingServerShare
         }
     ));
+    // (EC)DHE requires the extension (RFC 9846 §9.2, §6.2).
+    assert_eq!(error.alert(), AlertDescription::MISSING_EXTENSION);
     let with_psk = server_hello([1; 32], &[], AES_128, &[(43, &[3, 4]), (41, &[0, 0])]);
     let error = reply_error(true, with_psk);
     assert!(matches!(
         error,
         CheckReplyError::ServerHello {
-            source: ServerHelloError::MissingServerShare
+            source: ServerHelloError::PskWithoutServerShare
         }
     ));
     // RFC 9846 §4.3.11 names the alert.

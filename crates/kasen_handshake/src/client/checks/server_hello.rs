@@ -102,7 +102,8 @@ pub enum ServerHelloError {
         /// The failure.
         source: HelloFieldError,
     },
-    /// The ServerHello has no key share.
+    /// The ServerHello selects no PSK and has no key share, which (EC)DHE
+    /// requires (RFC 9846 §9.2).
     #[snafu(display("ServerHello has no key share"))]
     MissingServerShare,
     /// The server's key share is of a group the client did not share
@@ -129,6 +130,10 @@ pub enum ServerHelloError {
     /// (RFC 9846 §4.3.11).
     #[snafu(display("PSK selected with a suite of another hash"))]
     PskHash,
+    /// The server selected the PSK without a key share. The client offers its
+    /// PSKs with (EC)DHE only (RFC 9846 §4.3.11).
+    #[snafu(display("PSK selected without a key share"))]
+    PskWithoutServerShare,
 }
 
 /// The reply to the first ClientHello may not be used.
@@ -395,9 +400,13 @@ fn accept<C: TlsCrypto + Clone>(
     chain: ServerHelloChain<C>,
 ) -> Result<AcceptedServerHello<C>, ServerHelloError> {
     use server_hello_error::*;
-    let server_share = server_hello
-        .key_share()
-        .ok_or(ServerHelloError::MissingServerShare)?;
+    let selected_psk = server_hello.pre_shared_key();
+    let Some(server_share) = server_hello.key_share() else {
+        return match selected_psk {
+            Some(_) => PskWithoutServerShareSnafu.fail(),
+            None => MissingServerShareSnafu.fail(),
+        };
+    };
     let position = kept
         .exchanges
         .iter()
@@ -410,7 +419,6 @@ fn accept<C: TlsCrypto + Clone>(
         .swap_remove(position)
         .complete(server_share.key_exchange().as_ref())
         .context(KeyExchangeSnafu)?;
-    let selected_psk = server_hello.pre_shared_key();
     let (schedule, resumption, early) = match chain {
         ServerHelloChain::First { hello, psk } => match psk {
             Some(SentPsk {
@@ -801,7 +809,8 @@ impl ServerHelloError {
             Self::Field { source } => source.alert(),
             Self::KeyExchange { source } => key_exchange_alert(source),
             Self::Psk { source } => source.alert(),
-            Self::MissingServerShare | Self::UnsharedGroup { .. } | Self::PskHash => {
+            Self::MissingServerShare => AlertDescription::MISSING_EXTENSION,
+            Self::UnsharedGroup { .. } | Self::PskHash | Self::PskWithoutServerShare => {
                 AlertDescription::ILLEGAL_PARAMETER
             }
         }

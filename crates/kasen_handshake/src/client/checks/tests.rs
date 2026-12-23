@@ -54,10 +54,15 @@ fn each_failure_of_a_check_calls_for_its_alert() {
     ] {
         assert_alert(error, RetryRequestError::alert, A::ILLEGAL_PARAMETER);
     }
-    for error in [
+    assert_alert(
         ServerHelloError::MissingServerShare,
+        ServerHelloError::alert,
+        A::MISSING_EXTENSION,
+    );
+    for error in [
         ServerHelloError::UnsharedGroup { group },
         ServerHelloError::PskHash,
+        ServerHelloError::PskWithoutServerShare,
     ] {
         assert_alert(error, ServerHelloError::alert, A::ILLEGAL_PARAMETER);
     }
