@@ -77,7 +77,9 @@ pub fn key(seed: u8) -> Ed25519SigningKey {
     Ed25519SigningKey::from_pkcs8(&pkcs8(seed)).unwrap()
 }
 
-fn certificate(
+/// The certificate of `public_key`, valid from 2025 to 2049, signed by
+/// `signer`.
+pub fn certificate(
     serial: u8,
     issuer: &str,
     subject: &str,
@@ -101,22 +103,14 @@ fn certificate(
     seq(&[&tbs, &ed25519(), &bits(signature.as_bytes())])
 }
 
-/// The root, self-signed by `key(1)`.
-pub fn root() -> Vec<u8> {
-    let root = key(1);
+/// The extensions of the certificate of a CA.
+pub fn authority() -> Vec<Vec<u8>> {
     let basic_constraints = extension(&[0x55, 0x1d, 0x13], true, &seq(&[&tlv(0x01, &[0xff])]));
-    certificate(
-        1,
-        "Test Root",
-        "Test Root",
-        root.public_key(),
-        &[basic_constraints],
-        &root,
-    )
+    vec![basic_constraints]
 }
 
-/// The certificate of `key(2)` for example.com, issued by the root.
-pub fn leaf() -> Vec<u8> {
+/// The extensions of the certificate of a server for example.com.
+pub fn server() -> Vec<Vec<u8>> {
     let alternative_names = extension(
         &[0x55, 0x1d, 0x11],
         false,
@@ -130,12 +124,30 @@ pub fn leaf() -> Vec<u8> {
             &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01],
         )]),
     );
+    vec![alternative_names, server_auth]
+}
+
+/// The root, self-signed by `key(1)`.
+pub fn root() -> Vec<u8> {
+    let root = key(1);
+    certificate(
+        1,
+        "Test Root",
+        "Test Root",
+        root.public_key(),
+        &authority(),
+        &root,
+    )
+}
+
+/// The certificate of `key(2)` for example.com, issued by the root.
+pub fn leaf() -> Vec<u8> {
     certificate(
         2,
         "Test Root",
         "example.com",
         key(2).public_key(),
-        &[alternative_names, server_auth],
+        &server(),
         &key(1),
     )
 }

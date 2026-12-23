@@ -176,7 +176,10 @@ impl SchemeKeyMismatchError {
 
 #[cfg(test)]
 mod tests {
-    use super::{InvalidPublicKeyError, PublicKeyAlgorithm, SubjectPublicKey};
+    use super::{
+        EC_PUBLIC_KEY, ED25519, InvalidPublicKeyError, P256, PublicKeyAlgorithm, RSA_ENCRYPTION,
+        SubjectPublicKey,
+    };
     use crate::verify::der::MalformedDerError;
     use nitori_crypto::SignatureScheme;
 
@@ -268,5 +271,36 @@ mod tests {
         let mut trailing = XENON_KEY.to_vec();
         trailing.push(0);
         assert!(SubjectPublicKey::from_spki(&trailing).is_err());
+    }
+
+    #[test]
+    fn the_parameters_are_those_of_the_algorithm() {
+        let parses = |oid: &[u8], parameters: &[u8]| {
+            let algorithm = [&[0x06, oid.len() as u8], oid, parameters].concat();
+            let key = [
+                &[0x30, algorithm.len() as u8],
+                &algorithm[..],
+                &[0x03, 0x02, 0x00, 0x04],
+            ]
+            .concat();
+            let spki = [&[0x30, key.len() as u8], &key[..]].concat();
+            SubjectPublicKey::from_spki(&spki).is_ok()
+        };
+        let null = [0x05, 0x00];
+        let p256 = [&[0x06, 0x08], P256].concat();
+        // NULL (RFC 3279 §2.3.1).
+        assert!(parses(RSA_ENCRYPTION, &null));
+        for parameters in [&[][..], &[0x02, 0x01, 0x00], &[0x05, 0x01, 0x00]] {
+            assert!(!parses(RSA_ENCRYPTION, parameters), "{parameters:?}");
+        }
+        // None (RFC 8410 §3).
+        assert!(parses(ED25519, &[]));
+        assert!(!parses(ED25519, &null));
+        // A named curve, not NULL for an inherited one (RFC 5480 §2.1.1), and
+        // of the curves this crate verifies with.
+        assert!(parses(EC_PUBLIC_KEY, &p256));
+        for parameters in [&[][..], &null, &[0x06, 0x03, 0x2a, 0x03, 0x04]] {
+            assert!(!parses(EC_PUBLIC_KEY, parameters), "{parameters:?}");
+        }
     }
 }

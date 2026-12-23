@@ -47,6 +47,8 @@ const XENON: &[u8] = include_bytes!("../../testdata/docsrs/google-xenon2027h1.sp
 const NIMBUS: &[u8] = include_bytes!("../../testdata/docsrs/cloudflare-nimbus2027.spki.der");
 const SYCAMORE: &[u8] = include_bytes!("../../testdata/docsrs/letsencrypt-sycamore2027h1.spki.der");
 
+/// 2026-09-29T00:00:00Z, the first second of the leaf's validity.
+const NOT_BEFORE: u64 = 1_790_640_000;
 /// 2026-11-03T13:38:43Z, when the log list was published.
 const PUBLISHED: u64 = 1_793_713_123;
 /// 2026-11-04T00:00:00Z.
@@ -179,6 +181,22 @@ fn an_expired_certificate_fails() {
             &error,
             VerifyCertificateChainError::Path { source }
                 if matches!(source.get(), webpki::Error::CertExpired { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.alert(), AlertDescription::CERTIFICATE_EXPIRED);
+}
+
+/// RFC 9846 §6.2: certificate_expired is also for a certificate that is not
+/// valid yet.
+#[test]
+fn a_certificate_that_is_not_valid_yet_fails() {
+    let error = verify(&verifier(policy(), at(NOT_BEFORE - 1)), "docsrs.com").unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            VerifyCertificateChainError::Path { source }
+                if matches!(source.get(), webpki::Error::CertNotValidYet { .. })
         ),
         "{error:?}"
     );
