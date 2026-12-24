@@ -49,3 +49,10 @@ path = "fuzz_targets/handshake.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hostile_peer"
+path = "fuzz_targets/hostile_peer.rs"
+test = false
+doc = false
+bench = false
