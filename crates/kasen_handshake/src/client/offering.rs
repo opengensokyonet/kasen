@@ -15,6 +15,7 @@ use crate::{
     cipher_suite::{CipherSuite, SupportedSuite},
     client::ServerTarget,
     code_point::CodePointList,
+    extension::key_share::{DuplicateGroupError, DuplicateGroupSnafu},
     vector::LengthOutOfRangeError,
 };
 use alloc::{vec, vec::Vec};
@@ -96,7 +97,7 @@ impl<C> Offer<C> {
         for (index, group) in groups.iter().enumerate() {
             ensure!(
                 !groups[..index].contains(group),
-                DuplicateGroupSnafu {
+                DuplicateOfferedGroupSnafu {
                     group: group.algorithm()
                 }
             );
@@ -107,10 +108,10 @@ impl<C> Offer<C> {
             let position = groups
                 .iter()
                 .position(|offered| offered == share)
-                .context(KeyShareNotListedSnafu { group })?;
+                .context(KeyShareGroupNotOfferedSnafu { group })?;
             ensure!(
                 !key_share_groups[..index].contains(share),
-                DuplicateKeyShareSnafu { group }
+                DuplicateGroupSnafu { group }
             );
             ensure!(previous < Some(position), KeyShareOrderSnafu { group });
             previous = Some(position);
@@ -167,6 +168,23 @@ impl<C> core::fmt::Debug for Offer<C> {
     }
 }
 
+/// A list of groups to offer has one more than once (RFC 9846 §4.3.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("key exchange group {group:?} is listed more than once"))]
+pub struct DuplicateOfferedGroupError {
+    /// The group.
+    pub group: NamedGroup,
+}
+
+/// A key share is of a group that is not among those to offer
+/// (RFC 9846 §4.3.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("key share group {group:?} is not among the listed groups"))]
+pub struct KeyShareGroupNotOfferedError {
+    /// The group.
+    pub group: NamedGroup,
+}
+
 /// Failures of [`Offer::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module(invalid_offer), visibility(pub(crate)))]
@@ -200,23 +218,23 @@ pub enum InvalidOfferError {
         source: LengthOutOfRangeError,
     },
     /// A group is listed more than once (RFC 9846 §4.3.7).
-    #[snafu(display("key exchange group {group:?} is offered more than once"))]
+    #[snafu(transparent)]
     DuplicateGroup {
-        /// The group.
-        group: NamedGroup,
+        /// The failure, with the group.
+        source: DuplicateOfferedGroupError,
     },
     /// A key share is of a group the offer does not list
     /// (RFC 9846 §4.3.8).
-    #[snafu(display("key share of {group:?}, which is not offered"))]
+    #[snafu(transparent)]
     KeyShareNotListed {
-        /// The group.
-        group: NamedGroup,
+        /// The failure, with the group.
+        source: KeyShareGroupNotOfferedError,
     },
     /// Two key shares are of one group (RFC 9846 §4.3.8).
-    #[snafu(display("more than one key share of {group:?}"))]
+    #[snafu(transparent)]
     DuplicateKeyShare {
-        /// The group.
-        group: NamedGroup,
+        /// The failure, with the group.
+        source: DuplicateGroupError,
     },
     /// The key shares are not in the order of the offered groups
     /// (RFC 9846 §4.3.8).
@@ -327,13 +345,13 @@ impl<Y: Synchronization, S: BuildHasher + Default> PreferenceOffering<Y, S> {
         for (index, &group) in groups.iter().enumerate() {
             ensure!(
                 !groups[..index].contains(&group),
-                invalid_preference_offering::DuplicateGroupSnafu { group }
+                DuplicateOfferedGroupSnafu { group }
             );
         }
         for &group in &key_share_groups {
             ensure!(
                 groups.contains(&group),
-                invalid_preference_offering::KeyShareNotListedSnafu { group }
+                KeyShareGroupNotOfferedSnafu { group }
             );
         }
         Ok(Self {
@@ -353,20 +371,19 @@ impl<Y: Synchronization, S: BuildHasher> PreferenceOffering<Y, S> {
 
 /// Failures of [`PreferenceOffering::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module(invalid_preference_offering), visibility(pub(crate)))]
 pub enum InvalidPreferenceOfferingError {
     /// A group is listed more than once, which no offer may do
     /// (RFC 9846 §4.3.7).
-    #[snafu(display("key exchange group {group:?} is configured more than once"))]
+    #[snafu(transparent)]
     DuplicateGroup {
-        /// The group.
-        group: NamedGroup,
+        /// The failure, with the group.
+        source: DuplicateOfferedGroupError,
     },
     /// A key share group is not among the groups.
-    #[snafu(display("key share group {group:?} is not among the configured groups"))]
+    #[snafu(transparent)]
     KeyShareNotListed {
-        /// The group.
-        group: NamedGroup,
+        /// The failure, with the group.
+        source: KeyShareGroupNotOfferedError,
     },
 }
 
@@ -465,12 +482,13 @@ impl<C, Y: Synchronization, S: BuildHasher> OfferAttempt<C> for PreferenceAttemp
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidOfferError, InvalidPreferenceOfferingError, Offer, OfferAttempt, Offering,
-        PreferenceOffering, VerifierSupport,
+        DuplicateOfferedGroupError, InvalidOfferError, KeyShareGroupNotOfferedError, Offer,
+        OfferAttempt, Offering, PreferenceOffering, VerifierSupport,
     };
     use crate::{
         cipher_suite::{CipherSuite, SupportedSuite},
         client::ServerTarget,
+        extension::key_share::DuplicateGroupSnafu,
     };
     use nitori_crypto::{KeyExchange, NamedGroup, SignatureScheme, SignatureVerify};
     use nitori_crypto_aws_lc::AwsLcBackend;
@@ -581,9 +599,10 @@ mod tests {
                 vec![NamedGroup::SECP256R1]
             )
             .unwrap_err(),
-            InvalidPreferenceOfferingError::KeyShareNotListed {
+            KeyShareGroupNotOfferedError {
                 group: NamedGroup::SECP256R1
             }
+            .into()
         );
         let backend = AwsLcBackend;
         let suite = SupportedSuite::new(&backend, CipherSuite::TLS_AES_128_GCM_SHA256).unwrap();
@@ -592,9 +611,10 @@ mod tests {
         let scheme = backend.signature_scheme(SignatureScheme::ED25519).unwrap();
         assert_eq!(
             Offer::new(vec![suite], vec![x25519], vec![p256], vec![scheme], false).unwrap_err(),
-            InvalidOfferError::KeyShareNotListed {
+            KeyShareGroupNotOfferedError {
                 group: NamedGroup::SECP256R1
             }
+            .into()
         );
         assert_eq!(
             Offer::new(
@@ -605,9 +625,11 @@ mod tests {
                 false
             )
             .unwrap_err(),
-            InvalidOfferError::DuplicateKeyShare {
+            DuplicateGroupSnafu {
                 group: NamedGroup::X25519
             }
+            .build()
+            .into()
         );
         assert_eq!(
             Offer::new(vec![], vec![x25519], vec![], vec![scheme], false).unwrap_err(),
@@ -651,9 +673,10 @@ mod tests {
             );
             assert_eq!(
                 offer.unwrap_err(),
-                InvalidOfferError::DuplicateGroup {
+                DuplicateOfferedGroupError {
                     group: NamedGroup::X25519
                 }
+                .into()
             );
         }
     }
@@ -740,7 +763,7 @@ mod tests {
                     vec![NamedGroup::SECP256R1],
                 )
                 .unwrap_err(),
-                InvalidPreferenceOfferingError::DuplicateGroup { group }
+                DuplicateOfferedGroupError { group }.into()
             );
         }
     }

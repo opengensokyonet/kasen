@@ -109,7 +109,10 @@ fn check_groups<C>(entries: &[KeyShareEntry<C>]) -> Result<(), DuplicateGroupErr
 
 /// Two shares of a client are of the same group (RFC 9846 §4.3.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("more than one key share of {group:?}"))]
+#[snafu(
+    visibility(pub(crate)),
+    display("more than one key share of {group:?}")
+)]
 pub struct DuplicateGroupError {
     group: NamedGroup,
 }
