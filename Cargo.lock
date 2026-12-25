@@ -178,7 +178,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "nitori_bytes"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "bytes",
  "snafu",
@@ -187,7 +187,7 @@ dependencies = [
 [[package]]
 name = "nitori_call"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "bytes",
  "futures-core",
@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "nitori_call_macros"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -209,7 +209,7 @@ dependencies = [
 [[package]]
 name = "nitori_crypto"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "smallvec",
  "snafu",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "nitori_crypto_aws_lc"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "aws-lc-rs",
  "nitori_crypto",
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "nitori_io"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 dependencies = [
  "bytes",
  "nitori_call",
@@ -241,7 +241,7 @@ dependencies = [
 [[package]]
 name = "nitori_sync"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=b9fdb575785b80a309c39772aa94579ea51dfce5#b9fdb575785b80a309c39772aa94579ea51dfce5"
+source = "git+https://github.com/opengensokyonet/nitori?rev=5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c#5ce7e3c50714dc15eef2ab213f4c4b0a8c8b599c"
 
 [[package]]
 name = "num-conv"
