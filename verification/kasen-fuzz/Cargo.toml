@@ -13,11 +13,11 @@ resolver = "3"
 
 [dependencies]
 kasen_handshake = { path = "../../crates/kasen_handshake" }
-nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "f369ecc1310830f7204c0675ef91061dbba43378", default-features = false }
-nitori_crypto = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "f369ecc1310830f7204c0675ef91061dbba43378" }
-nitori_crypto_aws_lc = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "f369ecc1310830f7204c0675ef91061dbba43378", features = ["fixed-x25519"] }
-nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "f369ecc1310830f7204c0675ef91061dbba43378", default-features = false }
-nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "f369ecc1310830f7204c0675ef91061dbba43378", default-features = false }
+nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b9fdb575785b80a309c39772aa94579ea51dfce5", default-features = false }
+nitori_crypto = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b9fdb575785b80a309c39772aa94579ea51dfce5" }
+nitori_crypto_aws_lc = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b9fdb575785b80a309c39772aa94579ea51dfce5", features = ["fixed-x25519"] }
+nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b9fdb575785b80a309c39772aa94579ea51dfce5", default-features = false }
+nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b9fdb575785b80a309c39772aa94579ea51dfce5", default-features = false }
 bytes = { version = "1.12.1", default-features = false }
 time = { version = "0.3.55", default-features = false }
 libfuzzer-sys = "0.4.13"
