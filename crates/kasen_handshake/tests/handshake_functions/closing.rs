@@ -46,19 +46,28 @@ fn no_mistake<G, H: core::fmt::Debug>(_: &mut ConnectionState, _: &mut G, mistak
     panic!("{mistake:?}")
 }
 
-/// A connection that has closed ends the function before its configuration
-/// is looked at, so a host does not correct it in vain.
+/// A connection that closed before or during the check of its configuration
+/// is not given back for a mistake, so a host does not correct it in vain.
 #[test]
 fn a_closed_connection_is_not_given_back() {
-    let endpoints = Endpoints::new();
-    let mut wire = Wire::new();
-    for connection in [
-        &mut wire.server.parameters.connection,
-        &mut wire.client.parameters.connection,
-    ] {
-        connection.windows = Some([0; 3]);
-        connection.close();
+    for during_the_check in [false, true] {
+        let mut wire = Wire::new();
+        for connection in [
+            &mut wire.server.parameters.connection,
+            &mut wire.client.parameters.connection,
+        ] {
+            connection.windows = Some([0; 3]);
+            connection.close_at_window = during_the_check;
+            if !during_the_check {
+                connection.close();
+            }
+        }
+        both_end_as_closed(wire);
     }
+}
+
+fn both_end_as_closed(mut wire: Wire) {
+    let endpoints = Endpoints::new();
     let mut server = pin!(LentCall::<ServerSide, _>::new(ServerRun::new(
         server_handshake!(&endpoints).0,
         ServerStart::default(),

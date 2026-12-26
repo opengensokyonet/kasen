@@ -79,6 +79,8 @@ pub struct ConnectionState {
     pub handed_windows: Vec<(CryptoLevel, usize)>,
     /// The connection closes at the first write at 1-RTT, a ticket.
     pub close_at_ticket: bool,
+    /// The connection closes when a receive window is checked.
+    pub close_at_window: bool,
     /// The failure reported, as an `Option` of the side's failure.
     pub reported: Option<Box<dyn Any + Send>>,
 }

@@ -143,14 +143,15 @@ where
     O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
     U: ProtocolConfiguration<W, <W as ServerTransport<S::Target>>::Error>,
 {
-    // From here to the first message there is nothing to wait for, so what is
-    // checked still holds.
+    let checked = check_configuration(&mut io, &config.settings.limits);
+    // After the check: a connection that closed is not given back, also when
+    // it closed during the check.
     if let Some(source) = io.with(|view| W::closed(view.into_pin())) {
         return Err(RunHandshakeError::Handshake {
             source: transport(source),
         });
     }
-    let first = match check_configuration(&mut io, &config.settings.limits) {
+    let first = match checked {
         Ok(()) => match io.with(|view| W::take_first_message(view.into_pin())) {
             FirstMessage::NotRead => Ok(None),
             FirstMessage::Read(first) => Ok(Some(first)),

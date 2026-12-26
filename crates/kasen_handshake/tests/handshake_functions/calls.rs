@@ -118,6 +118,9 @@ fn check_window(
     level: CryptoLevel,
     required: usize,
 ) -> Result<(), Fault> {
+    if parameters.connection().close_at_window {
+        parameters.connection().close();
+    }
     match parameters.connection().windows {
         Some(windows) if windows[index(level)] < required => Err(Fault::Window(level)),
         _ => Ok(()),

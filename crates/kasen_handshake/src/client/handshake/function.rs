@@ -126,13 +126,15 @@ where
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
 {
-    // A connection already closed takes precedence over a configuration error.
+    let checked = check_configuration(&mut io, &config);
+    // After the check: a connection that closed is not given back, also when
+    // it closed during the check.
     if let Some(source) = io.with(|view| W::closed(view.into_pin())) {
         return Err(RunHandshakeError::Handshake {
             source: transport(source),
         });
     }
-    let (offer, attempt) = match check_configuration(&mut io, &config) {
+    let (offer, attempt) = match checked {
         Ok(checked) => checked,
         Err(source) => {
             return Err(RunHandshakeError::Configuration {
