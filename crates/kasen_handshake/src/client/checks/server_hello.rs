@@ -663,7 +663,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
         // so a ticket that expired since the first one stays.
         let ticket = ticket.filter(|offered| offered.hash.algorithm() == suite.hash().algorithm());
         let psk = ticket.as_ref().map(|offered| (offered, false));
-        let hello = kept.hello(cookie.as_ref(), psk, clock)?;
+        let hello = kept.hello(cookie.as_ref(), psk, clock.now())?;
         kept.offered.set_extensions(extension_types(&hello));
         let (encoded, chain) = match ticket {
             Some(ticket) => {

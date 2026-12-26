@@ -7,7 +7,7 @@ mod common;
 
 use bytes::Bytes;
 use common::{now, pki::leaf_key};
-use core::time::Duration;
+use core::{cell::Cell, time::Duration};
 use kasen_handshake::{
     alert::AlertDescription,
     cipher_suite::{CipherSuite, SupportedSuite},
@@ -32,7 +32,7 @@ use kasen_handshake::{
         offering::{Offer, VerifierSupport},
         ticket::StoredTicket,
     },
-    clock::ManualClock,
+    clock::{Clock, ManualClock},
     extension::{
         ExtensionType, OpaqueData,
         alpn::{ProtocolName, ProtocolNameList},
@@ -42,6 +42,7 @@ use kasen_handshake::{
     message::{
         HandshakeMessage, MessageLimit, MessageLimits,
         certificate::CertificateEntry,
+        client_hello::{ClientHelloExtension, codec::read_client_hello},
         codec::ReadHandshakeMessageHostExt as _,
         new_session_ticket::{
             NewSessionTicket, NewSessionTicketExtension, TicketLifetime, TicketNonce,
@@ -56,6 +57,7 @@ use nitori_crypto::{
 };
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_sync::MutexSynchronization;
+use time::UtcDateTime;
 
 /// Whether the client keeps a ticket of `len` bytes that lives `lifetime`
 /// seconds.
@@ -203,13 +205,14 @@ fn sent_after(
         CipherSuite::TLS_AES_256_GCM_SHA384,
         CipherSuite::TLS_CHACHA20_POLY1305_SHA256,
     ];
-    sent_with(&suites, age, ticket, offered, early_data)
+    let clock = ManualClock::<MutexSynchronization>::new(now() + age);
+    sent_with(&suites, &clock, ticket, offered, early_data)
 }
 
-/// [`sent_after`], offering `suites`.
+/// [`sent`], offering `suites` at the time of `clock`.
 fn sent_with(
     suites: &[CipherSuite],
-    age: Duration,
+    clock: &impl Clock,
     ticket: bool,
     offered: &'static [u8],
     early_data: bool,
@@ -250,7 +253,7 @@ fn sent_with(
             ticket,
             early_data,
         },
-        &ManualClock::<MutexSynchronization>::new(now() + age),
+        clock,
     )
     .unwrap()
 }
@@ -280,6 +283,38 @@ fn an_expired_ticket_is_not_offered() {
             offered
         );
     }
+}
+
+#[test]
+fn ticket_expiry_and_the_age_on_the_wire_use_the_same_time() {
+    struct ExpiryClock {
+        reads: Cell<usize>,
+    }
+
+    impl Clock for ExpiryClock {
+        fn now(&self) -> UtcDateTime {
+            let reads = self.reads.get();
+            self.reads.set(reads + 1);
+            now() + Duration::from_millis(if reads == 0 { 599_999 } else { 600_001 })
+        }
+    }
+
+    let clock = ExpiryClock {
+        reads: Cell::new(0),
+    };
+    let suites = [CipherSuite::TLS_AES_128_GCM_SHA256];
+    let mut first = sent_with(&suites, &clock, true, b"h3", true);
+    let hello = read_client_hello(&mut first.encoded).unwrap();
+    let psk = hello.pre_shared_key();
+    let early = hello
+        .extensions()
+        .contains(&ClientHelloExtension::EarlyData);
+    assert_eq!(early, psk.is_some());
+    assert_eq!(first.early_data.is_some(), early);
+    if let Some(psk) = psk {
+        assert!(psk.identities()[0].obfuscated_ticket_age() < 600_000);
+    }
+    assert_eq!(clock.reads.get(), 1);
 }
 
 fn reply_error(ticket: bool, reply: HandshakeMessage) -> CheckReplyError {
@@ -555,7 +590,8 @@ fn a_suite_that_was_not_offered_is_refused() {
             CipherSuite::TLS_AES_128_GCM_SHA256,
             CipherSuite::TLS_AES_256_GCM_SHA384,
         ];
-        let sent = sent_with(&suites, Duration::ZERO, false, b"h3", false).sent;
+        let clock = ManualClock::<MutexSynchronization>::new(now());
+        let sent = sent_with(&suites, &clock, false, b"h3", false).sent;
         sent.check_reply(&reply).err().unwrap()
     };
     let server_hello = error(hello(CHACHA20, false));

@@ -37,6 +37,7 @@ use nitori_crypto::{
     Secret, SignatureScheme, StartedExchange, Supported,
 };
 use snafu::{ResultExt, Snafu};
+use time::UtcDateTime;
 
 /// What a ClientHello offered, without the backend's handles and the
 /// secrets: what the checks of certificates compare against.
@@ -251,6 +252,14 @@ pub fn client_hello<C: TlsCrypto + Clone>(
         ticket,
         early_data,
     } = input;
+    let exchanges = offer
+        .key_share_groups()
+        .iter()
+        .map(|&group| KeyExchange::start(&backend, group))
+        .collect::<Result<Vec<_>, _>>()
+        .context(KeyGenerationSnafu)?;
+    let random = HelloRandom(Random::random(&backend).context(RandomSnafu)?);
+    // One time decides whether the ticket has expired and gives its age.
     let now = clock.now();
     let ticket = ticket.filter(|ticket| !ticket.expired(now));
     let ticket = ticket.and_then(|ticket| {
@@ -281,13 +290,6 @@ pub fn client_hello<C: TlsCrypto + Clone>(
             })
             .flatten()
     });
-    let exchanges = offer
-        .key_share_groups()
-        .iter()
-        .map(|&group| KeyExchange::start(&backend, group))
-        .collect::<Result<Vec<_>, _>>()
-        .context(KeyGenerationSnafu)?;
-    let random = HelloRandom(Random::random(&backend).context(RandomSnafu)?);
     let offered = Offered {
         target,
         random,
@@ -309,7 +311,7 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     let psk = ticket
         .as_ref()
         .map(|offered| (offered, zero_rtt_suite.is_some()));
-    let hello = kept.hello(None, psk, clock)?;
+    let hello = kept.hello(None, psk, now)?;
     kept.offered.extensions = extension_types(&hello);
     let (encoded, psk, early_data) = match ticket {
         Some(offered) => {
@@ -354,7 +356,7 @@ impl<C: TlsCrypto> Kept<C> {
         &self,
         cookie: Option<&Cookie<Bytes>>,
         psk: Option<(&OfferedTicket<C>, bool)>,
-        clock: &impl Clock,
+        now: UtcDateTime,
     ) -> Result<ClientHello<Bytes>, ClientHelloError> {
         use ClientHelloExtension as X;
         use client_hello_error::*;
@@ -432,7 +434,7 @@ impl<C: TlsCrypto> Kept<C> {
             if early_data {
                 extensions.push(X::EarlyData);
             }
-            let age = ticket.obfuscated_ticket_age(clock.now());
+            let age = ticket.obfuscated_ticket_age(now);
             let identity =
                 PskIdentity::new(ticket.ticket.clone(), age).context(TicketIdentitySnafu)?;
             let binder = PskBinderEntry::new(Bytes::from(vec![0; hash.algorithm().output_len()]))
