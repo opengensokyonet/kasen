@@ -19,6 +19,11 @@ use nitori_bytes::SplitTo;
 use nitori_io::error::IncompleteError;
 use snafu::{ResultExt, Snafu};
 
+/// Sums lengths before a range check. Overflow exceeds every TLS length limit.
+pub(crate) fn sum_lengths(lengths: impl IntoIterator<Item = usize>) -> usize {
+    lengths.into_iter().fold(0, usize::saturating_add)
+}
+
 /// A length lies outside the range its field allows.
 ///
 /// It is constructed only when the check fails, so the length is always
@@ -193,4 +198,15 @@ pub(crate) fn write_vector(dst: &mut impl BufMut, width: Width, bytes: &[u8]) {
 pub(crate) fn write_header(dst: &mut impl BufMut, message: HandshakeType, body_len: usize) {
     dst.put_u8(message.get());
     write_length(dst, Width::U24, body_len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sum_lengths;
+
+    #[test]
+    fn the_sum_of_lengths_saturates_on_overflow() {
+        assert_eq!(sum_lengths([1, 2, 3]), 6);
+        assert_eq!(sum_lengths([usize::MAX, 1]), usize::MAX);
+    }
 }

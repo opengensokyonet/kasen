@@ -4,7 +4,10 @@
 //! in EncryptedExtensions it is a list of exactly one name, the
 //! [`ProtocolName`] the server selected.
 
-use crate::{vector::LengthOutOfRangeError, width::Width};
+use crate::{
+    vector::{LengthOutOfRangeError, sum_lengths},
+    width::Width,
+};
 use alloc::vec::Vec;
 use snafu::Snafu;
 
@@ -57,7 +60,7 @@ impl<C: AsRef<[u8]>> ProtocolNameList<C> {
     /// [`LengthOutOfRangeError`] if `names` is empty or its encoding is longer
     /// than 65533 bytes, so that the list fits the extension.
     pub fn new(names: Vec<ProtocolName<C>>) -> Result<Self, LengthOutOfRangeError> {
-        let len = names.iter().map(ProtocolName::entry_len).sum();
+        let len = sum_lengths(names.iter().map(ProtocolName::entry_len));
         LengthOutOfRangeError::check(len, 2..=Width::U16.max() - 2)?;
         Ok(Self { names })
     }

@@ -9,7 +9,10 @@
 //! ClientHello with binders of the right lengths, computes the binders over
 //! the bytes before [`OfferedPsks::binders_len`] and writes them in place.
 
-use crate::{vector::LengthOutOfRangeError, width::Width};
+use crate::{
+    vector::{LengthOutOfRangeError, sum_lengths},
+    width::Width,
+};
 use alloc::vec::Vec;
 use snafu::{ResultExt, Snafu};
 
@@ -131,19 +134,16 @@ impl<C: AsRef<[u8]>> OfferedPsks<C> {
 
     /// The number of bytes [`codec::write_offered_psks`] writes.
     pub fn encoded_len(&self) -> usize {
-        let identities: usize = self.identities.iter().map(PskIdentity::entry_len).sum();
-        2 + identities + self.binders_len()
+        let identities = sum_lengths(self.identities.iter().map(PskIdentity::entry_len));
+        sum_lengths([2, identities, self.binders_len()])
     }
 
     /// The number of bytes the binders take at the end of the encoding,
     /// their length field included: what a binder does not cover of a
     /// ClientHello whose last extension this is.
     pub fn binders_len(&self) -> usize {
-        2 + self
-            .binders
-            .iter()
-            .map(PskBinderEntry::entry_len)
-            .sum::<usize>()
+        let binders = sum_lengths(self.binders.iter().map(PskBinderEntry::entry_len));
+        binders.saturating_add(2)
     }
 }
 

@@ -5,7 +5,10 @@
 //! [`SignedCertificateTimestampList`], the serialized SCTs for the
 //! certificate, which this crate does not interpret.
 
-use crate::{vector::LengthOutOfRangeError, width::Width};
+use crate::{
+    vector::{LengthOutOfRangeError, sum_lengths},
+    width::Width,
+};
 use alloc::vec::Vec;
 
 /// A nonempty list of serialized SCTs, each of 1 to 65535 bytes.
@@ -26,7 +29,7 @@ impl<C: AsRef<[u8]>> SignedCertificateTimestampList<C> {
         for timestamp in &timestamps {
             LengthOutOfRangeError::check(timestamp.as_ref().len(), 1..=Width::U16.max())?;
         }
-        let len = timestamps.iter().map(|sct| 2 + sct.as_ref().len()).sum();
+        let len = sum_lengths(timestamps.iter().map(|sct| 2 + sct.as_ref().len()));
         LengthOutOfRangeError::check(len, 1..=Width::U16.max() - 2)?;
         Ok(Self { timestamps })
     }

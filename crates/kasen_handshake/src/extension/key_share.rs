@@ -4,7 +4,10 @@
 //! offers; in a ServerHello it is the one [`KeyShareEntry`] of the server; in
 //! a HelloRetryRequest it is the `NamedGroup` the server selected.
 
-use crate::{vector::LengthOutOfRangeError, width::Width};
+use crate::{
+    vector::{LengthOutOfRangeError, sum_lengths},
+    width::Width,
+};
 use alloc::{collections::BTreeSet, vec::Vec};
 use nitori_crypto::NamedGroup;
 use snafu::{ResultExt, Snafu};
@@ -68,7 +71,7 @@ impl<C: AsRef<[u8]>> ClientShares<C> {
     /// 65533 bytes, so that the list fits the extension.
     pub fn new(entries: Vec<KeyShareEntry<C>>) -> Result<Self, InvalidClientSharesError> {
         check_groups(&entries)?;
-        let len = entries.iter().map(KeyShareEntry::encoded_len).sum();
+        let len = sum_lengths(entries.iter().map(KeyShareEntry::encoded_len));
         LengthOutOfRangeError::check(len, 0..=Width::U16.max() - 2)
             .context(invalid_client_shares::LengthSnafu)?;
         Ok(Self { entries })

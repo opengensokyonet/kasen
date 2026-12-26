@@ -12,7 +12,7 @@ use crate::{
         certificate_type::CertificateType, check_block,
         signed_certificate_timestamp::SignedCertificateTimestampList,
     },
-    vector::LengthOutOfRangeError,
+    vector::{LengthOutOfRangeError, sum_lengths},
     width::Width,
 };
 use alloc::vec::Vec;
@@ -195,15 +195,13 @@ impl<C: AsRef<[u8]>> Certificate<C> {
     }
 
     fn list_len(&self) -> usize {
-        self.certificates
-            .entries()
-            .iter()
-            .map(CertificateEntry::encoded_len)
-            .sum()
+        let entries = self.certificates.entries();
+        sum_lengths(entries.iter().map(CertificateEntry::encoded_len))
     }
 
     fn body_len(&self) -> usize {
-        1 + self.certificate_request_context.as_ref().len() + 3 + self.list_len()
+        let context = self.certificate_request_context.as_ref();
+        sum_lengths([1, context.len(), 3, self.list_len()])
     }
 
     /// The number of bytes [`codec::write_certificate`] writes, the message

@@ -30,7 +30,7 @@ use crate::{
     alert::AlertDescription,
     code_point::code_point,
     source::read_u16,
-    vector::{ExcessBytesError, LengthOutOfRangeError, ReadVectorError, read_vector},
+    vector::{ExcessBytesError, LengthOutOfRangeError, ReadVectorError, read_vector, sum_lengths},
     width::Width,
 };
 use alloc::collections::BTreeSet;
@@ -520,7 +520,7 @@ pub(crate) fn check_block<X: BlockEntry>(
         // invariant: the value of every extension is built within the
         // 2^16 - 1 bytes of extension data.
         debug_assert!(data_len <= Width::U16.max(), "{extension_type:?}");
-        len += 4 + data_len;
+        len = sum_lengths([len, 4, data_len]);
     }
     LengthOutOfRangeError::check(len, range).context(invalid_extensions::LengthSnafu)?;
     Ok(len)
