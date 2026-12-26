@@ -27,12 +27,15 @@ use crate::{
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInputExt as _, CryptoLevel, CryptoOutputExt as _},
-    handshake::{HandshakeError, ProtocolConfiguration, ReturnedHandshakeError, RunHandshakeError},
+    handshake::{
+        HandshakeError, ProtocolConfiguration, ProtocolViolationError, ReturnedHandshakeError,
+        RunHandshakeError,
+    },
     key_log::{KeyLog, KeyLogLabel},
     message::{
         HandshakeMessage, HandshakeType, MessageLimits, ReceivedMessageType,
         certificate::{Certificate, CertificateList, codec::write_certificate},
-        codec::read_expected_handshake_message,
+        codec::{ReadHandshakeMessageError, read_expected_handshake_message},
     },
     resumption::ResumptionScope,
     role::Client,
@@ -473,18 +476,22 @@ where
         resumption,
     } = reception;
     move_to(io, CryptoLevel::OneRtt)?;
+    let expected = &[ReceivedMessageType::NewSessionTicket];
     loop {
-        let message = read_message(
-            io,
-            limits,
-            Some(hash),
-            &[
-                ReceivedMessageType::NewSessionTicket,
-                // Refused by the check, with PROTOCOL_VIOLATION.
-                ReceivedMessageType::CertificateRequest,
-            ],
-        )
-        .await?;
+        let message = match read_message(io, limits, Some(hash), expected).await {
+            // Refused for its type, whatever its length (RFC 9001 §4.4).
+            Err(HandshakeError::Alert {
+                source:
+                    ClientAlertError::Message {
+                        source: ReadHandshakeMessageError::Unexpected { source },
+                    },
+            }) if source.message_type() == HandshakeType::CERTIFICATE_REQUEST => {
+                return Err(HandshakeError::ProtocolViolation {
+                    source: ProtocolViolationError::PostHandshakeCertificateRequest,
+                });
+            }
+            result => result?,
+        };
         if let Some(ticket) = check_post_handshake_message(&message)? {
             let ticket = ticket.stored_ticket(&resumption, &origin, clock.now());
             tickets.store(&target, &scope, ticket);
