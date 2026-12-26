@@ -87,7 +87,8 @@ pub enum RetryRequestError {
         /// The group.
         group: NamedGroup,
     },
-    /// No new share, no cookie and no early data to withdraw (RFC 9846 §4.2.4).
+    /// No new share, no cookie, and neither early data nor a ticket to
+    /// withdraw (RFC 9846 §4.2.4).
     #[snafu(display("HelloRetryRequest changes nothing"))]
     RetryWithoutChange,
 }
@@ -292,8 +293,8 @@ enum RetryChange<C: TlsCrypto> {
     },
     /// A cookie without a new share.
     Cookie(Cookie<Bytes>),
-    /// Only the withdrawal of early data.
-    WithdrawEarlyData,
+    /// Only the withdrawal of early data, or of a ticket of another hash.
+    Withdraw,
 }
 
 /// The chain after the second ClientHello: the Early Secret of the offered
@@ -512,7 +513,7 @@ impl<C: TlsCrypto + Clone> SentClientHello<C> {
     /// hash. A HelloRetryRequest must pass the same checks of the fields it
     /// shares with it, `cookie` being allowed unasked. It must ask for a
     /// group listed and not yet shared, carry a cookie or cause the client
-    /// to withdraw `early_data`.
+    /// to withdraw `early_data` or a ticket whose hash is not the suite's.
     ///
     /// # Errors
     ///
@@ -579,6 +580,9 @@ fn check_retry<C: TlsCrypto + Clone>(
         Cookie::new(Bytes::copy_from_slice(cookie.cookie())).expect("a valid cookie")
     });
     let early_offered = psk.as_ref().is_some_and(|psk| psk.early_data);
+    let ticket_leaves = psk
+        .as_ref()
+        .is_some_and(|psk| psk.offered.hash.algorithm() != suite.hash().algorithm());
     let change = match retry.key_share() {
         Some(group) => {
             let group = kept
@@ -594,7 +598,7 @@ fn check_retry<C: TlsCrypto + Clone>(
         }
         None => match cookie {
             Some(cookie) => RetryChange::Cookie(cookie),
-            None if early_offered => RetryChange::WithdrawEarlyData,
+            None if early_offered || ticket_leaves => RetryChange::Withdraw,
             None => return Err(RetryRequestError::RetryWithoutChange),
         },
     };
@@ -621,7 +625,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
     pub fn requested_group(&self) -> Option<Supported<C, NamedGroup>> {
         match self.change {
             RetryChange::KeyShare { group, .. } => Some(group),
-            RetryChange::Cookie(_) | RetryChange::WithdrawEarlyData => None,
+            RetryChange::Cookie(_) | RetryChange::Withdraw => None,
         }
     }
 
@@ -630,7 +634,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
         match &self.change {
             RetryChange::KeyShare { cookie, .. } => cookie.is_some(),
             RetryChange::Cookie(_) => true,
-            RetryChange::WithdrawEarlyData => false,
+            RetryChange::Withdraw => false,
         }
     }
 
@@ -663,7 +667,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
                 cookie
             }
             RetryChange::Cookie(cookie) => Some(cookie),
-            RetryChange::WithdrawEarlyData => None,
+            RetryChange::Withdraw => None,
         };
         // A PSK may leave the ClientHello only for its hash (RFC 9846 §4.2.2),
         // so a ticket that expired since the first one stays.

@@ -429,6 +429,28 @@ fn a_retry_can_withdraw_early_data_alone() {
 }
 
 #[test]
+fn a_retry_can_withdraw_a_ticket_of_another_hash_alone() {
+    let first = sent(true, b"h3", false).sent;
+    let Ok(ServerReply::HelloRetryRequest(checked)) =
+        first.check_reply(&retry(AES_256, None, false))
+    else {
+        panic!("a HelloRetryRequest");
+    };
+    let mut second = checked
+        .client_hello(&ManualClock::<MutexSynchronization>::new(now()))
+        .unwrap();
+    let retried = read_client_hello(&mut second.encoded).unwrap();
+    assert!(retried.pre_shared_key().is_none());
+    assert!(retried.key_share().is_some());
+    assert!(
+        second
+            .sent
+            .check_server_hello(&hello(AES_256, false))
+            .is_ok()
+    );
+}
+
+#[test]
 fn a_checked_retry_request_says_what_it_asks_for() {
     let checked = |group, cookie| {
         let first = sent(false, b"h3", false).sent;
