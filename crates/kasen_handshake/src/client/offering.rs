@@ -8,8 +8,8 @@
 //! asked for with a HelloRetryRequest.
 //!
 //! An offer is one interaction: [`Offering::offer`] returns the [`Offer`]
-//! with an [`OfferAttempt`], which the handshake consumes with the group of
-//! a HelloRetryRequest, or drops when there was none.
+//! with an [`OfferAttempt`], which the handshake consumes with the group a
+//! HelloRetryRequest asked for, or drops when none did.
 
 use crate::{
     cipher_suite::{CipherSuite, SupportedSuite},
@@ -273,9 +273,9 @@ pub trait Offering<C> {
 
 /// The outcome of one offer.
 ///
-/// Dropping the value means the server did not send a HelloRetryRequest, or
-/// that the handshake failed before the server's Finished authenticated it, so
-/// any remembered retry group is not updated.
+/// Dropping the value means no HelloRetryRequest asked for a group, or that
+/// the handshake failed before the server's Finished authenticated it, so any
+/// remembered retry group is not updated.
 pub trait OfferAttempt<C> {
     /// The server asked for a key share of `group` with a
     /// HelloRetryRequest, and the handshake authenticated the server's

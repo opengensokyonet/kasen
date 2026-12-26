@@ -37,7 +37,7 @@ pub struct LengthOutOfRangeError {
 }
 
 impl LengthOutOfRangeError {
-    /// The length.
+    /// The length, or [`usize::MAX`] for a longer one.
     pub const fn length(self) -> usize {
         self.len
     }
