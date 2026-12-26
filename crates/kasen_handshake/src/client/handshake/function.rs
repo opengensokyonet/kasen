@@ -393,12 +393,7 @@ where
 
     // The client's Certificate, which is empty, and Finished.
     if certificate_requested {
-        let certificate =
-            Certificate::<Bytes>::new(Bytes::new(), CertificateList::X509(Vec::new()))
-                // invariant: an empty list fits the message.
-                .expect("an empty Certificate");
-        let mut encoded = Vec::with_capacity(certificate.encoded_len());
-        write_certificate(&mut encoded, &certificate);
+        let encoded = encode_empty_certificate();
         write_message(io, &encoded).await?;
         main = main.add(&encoded);
     }
@@ -421,6 +416,15 @@ where
         scope,
         resumption,
     })
+}
+
+fn encode_empty_certificate() -> Vec<u8> {
+    let certificate = Certificate::<Bytes>::new(Bytes::new(), CertificateList::X509(Vec::new()))
+        // invariant: an empty list fits the message.
+        .expect("an empty Certificate");
+    let mut encoded = Vec::with_capacity(certificate.encoded_len());
+    write_certificate(&mut encoded, &certificate);
+    encoded
 }
 
 /// Keeps the tickets the server sends; it ends only when it fails.

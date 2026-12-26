@@ -6,7 +6,10 @@ use crate::{
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInputExt as _, CryptoLevel, CryptoOutputExt as _},
-    extension::{early_data::MaxEarlyDataSize, key_share::KeyShareEntry},
+    extension::{
+        InvalidExtensionBlockError, OpaqueData, alpn::ProtocolName, early_data::MaxEarlyDataSize,
+        key_share::KeyShareEntry,
+    },
     handshake::{
         HandshakeError, LegacySessionIdError, ProtocolConfiguration, ReturnedHandshakeError,
         RunHandshakeError,
@@ -47,17 +50,20 @@ use crate::{
         layers::{AcceptedHello, HelloLayers},
         peer::PeerAuthentication,
         resumption::{ResumptionDecision, VerifiedResumption},
-        selection::{RetryRequest, Selection, SelectionOutcome, ServerHelloSecrets},
+        selection::{
+            RetryRequest, Selection, SelectionOutcome, ServerEarlySecret, ServerHelloSecrets,
+        },
         targets::TargetSelection,
         ticket::{Issuing, RemainingResumption, Resumable, TicketPolicy, TicketSlot},
     },
+    vector::LengthOutOfRangeError,
     version::ProtocolVersion,
 };
 use alloc::{vec, vec::Vec};
 use bytes::Bytes;
 use core::time::Duration;
 use nitori_call::{LentAccess, ReceiverAccess};
-use nitori_crypto::{HashAlgorithm, Random, SignatureScheme, SigningKey};
+use nitori_crypto::{HashAlgorithm, KeyShare, Random, Signature, SignatureScheme, SigningKey};
 use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 use time::UtcDateTime;
 
@@ -162,14 +168,18 @@ where
     finish_handshake!(io, W, completed, error)
 }
 
-/// How the handshake fails, before the failure is shared.
-type Failed<L, S, P, W> = HandshakeError<
-    ServerAlertError<
-        <L as HelloLayers>::Error,
-        <S as TargetSelection>::Error,
-        <<P as CertificateSelection<<S as TargetSelection>::Target>>::Key as SigningKey>::Error,
-    >,
-    <W as ServerTransport<<S as TargetSelection>::Target>>::Error,
+/// The failure with the layer, target selection and signing errors already
+/// projected from the services.
+type ProjectedError<T, W, V, D, X> =
+    HandshakeError<ServerAlertError<V, D, X>, <W as ServerTransport<T>>::Error>;
+
+/// How the handshake fails with services L, S and P, before sharing the alert.
+type Failed<L, S, P, W> = ProjectedError<
+    <S as TargetSelection>::Target,
+    W,
+    <L as HelloLayers>::Error,
+    <S as TargetSelection>::Error,
+    <<P as CertificateSelection<<S as TargetSelection>::Target>>::Key as SigningKey>::Error,
 >;
 
 /// What issuing tickets needs of the completed handshake.
@@ -327,34 +337,8 @@ where
         .map_err(|source| alert(ServerAlertError::KeyExchange { source }))?;
     let random =
         Random::random(&backend).map_err(|source| alert(ServerAlertError::Random { source }))?;
-    let mut extensions = vec![
-        ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
-        ServerHelloExtension::KeyShare(
-            KeyShareEntry::new(
-                early.selection().group().algorithm(),
-                Bytes::copy_from_slice(agreement.server_share().as_bytes()),
-            )
-            // invariant: a backend's share is the size of its group's share.
-            .expect("a key share of the group"),
-        ),
-    ];
     let resumed = early.psk_index().is_some();
-    if let Some(index) = early.psk_index() {
-        extensions.push(ServerHelloExtension::PreSharedKey(index));
-    }
-    let server_hello = ServerHello::new(
-        ProtocolVersion::TLS_1_2,
-        HelloRandom(random),
-        *early.selection().hello().client_hello().legacy_session_id(),
-        early.selection().suite().suite(),
-        extensions,
-    )
-    // invariant: three short extensions fit the block, and a random equal to
-    // that of a HelloRetryRequest is a broken backend.
-    .expect("a ServerHello of three extensions");
-    let encoded = encode(server_hello.encoded_len(), |sink| {
-        write_server_hello(sink, &server_hello);
-    });
+    let encoded = encode_server_hello(&early, HelloRandom(random), agreement.server_share());
     write_message(io, &encoded).await?;
     let ServerHelloSecrets {
         handshake,
@@ -394,28 +378,14 @@ where
     move_to(io, CryptoLevel::Handshake)?;
 
     // EncryptedExtensions.
-    let mut extensions = Vec::new();
-    // RFC 6066 §3: the answer to a name that guided the selection, never in a
-    // resumed handshake. The selection does not say whether it used the name.
-    if !resumed && hello.client_hello().server_name().is_some() {
-        extensions.push(EncryptedExtensionsExtension::ServerName);
-    }
-    if let Some(protocol) = &selected.application_protocol {
-        extensions.push(
-            EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(protocol.clone()),
-        );
-    }
-    if early_data {
-        extensions.push(EncryptedExtensionsExtension::EarlyData);
-    }
-    extensions.push(EncryptedExtensionsExtension::QuicTransportParameters(
-        local.clone(),
-    ));
-    let encrypted = EncryptedExtensions::new(extensions)
-        .map_err(|source| alert(ServerAlertError::EncryptedExtensions { source }))?;
-    let encoded = encode(encrypted.encoded_len(), |sink| {
-        write_encrypted_extensions(sink, &encrypted);
-    });
+    let encoded = encode_encrypted_extensions(
+        hello.client_hello(),
+        resumed,
+        selected.application_protocol.as_ref(),
+        early_data,
+        &local,
+    )
+    .map_err(|source| alert(ServerAlertError::EncryptedExtensions { source }))?;
     write_message(io, &encoded).await?;
     let mut handshake = handshake.add(&encoded);
 
@@ -434,30 +404,14 @@ where
                 certificate_schemes(hello.client_hello(), offered),
             )
             .map_err(|source| alert(ServerAlertError::NoCommonScheme { source }))?;
-        let entries = presented
-            .certificates()
-            .iter()
-            .map(|certificate| CertificateEntry::new(certificate.clone(), Vec::new()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| alert(ServerAlertError::CertificateEntry { source }))?;
-        let certificate = Certificate::new(Bytes::new(), CertificateList::X509(entries))
-            .map_err(|source| alert(ServerAlertError::Certificate { source }))?;
-        let encoded = encode(certificate.encoded_len(), |sink| {
-            write_certificate(sink, &certificate);
-        });
+        let encoded = encode_certificate(presented.certificates()).map_err(alert)?;
         write_message(io, &encoded).await?;
         handshake = handshake.add(&encoded);
         let content = handshake.certificate_verify_content();
         let signature = unless_closed!(io, W, presented.sign(content.as_bytes()))
             .map_err(|source| alert(ServerAlertError::Signing { source }))?;
-        let verify = CertificateVerify::new(
-            presented.scheme(),
-            Bytes::copy_from_slice(signature.as_bytes()),
-        )
-        .map_err(|source| alert(ServerAlertError::SignatureLength { source }))?;
-        let encoded = encode(verify.encoded_len(), |sink| {
-            write_certificate_verify(sink, &verify);
-        });
+        let encoded = encode_certificate_verify(presented.scheme(), &signature)
+            .map_err(|source| alert(ServerAlertError::SignatureLength { source }))?;
         write_message(io, &encoded).await?;
         handshake = handshake.add(&encoded);
     }
@@ -518,7 +472,7 @@ where
 async fn issue_tickets<T, W, B, I, Z, O, V, D, X, F>(
     io: &mut impl LentAccess<Family = W>,
     issuance: Option<TicketIssuance<B, I, Z, O>>,
-) -> Result<(), HandshakeError<ServerAlertError<V, D, X>, <W as ServerTransport<T>>::Error>>
+) -> Result<(), ProjectedError<T, W, V, D, X>>
 where
     W: ServerConnection<B, T, F>,
     B: TlsCrypto + Clone,
@@ -632,6 +586,93 @@ fn encode_hello_retry_request<C: TlsCrypto + Clone, T, S>(
     })
 }
 
+fn encode_server_hello<C: TlsCrypto + Clone, T, S>(
+    early: &ServerEarlySecret<C, T, S>,
+    random: HelloRandom,
+    share: &KeyShare,
+) -> Bytes {
+    let mut extensions = vec![
+        ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
+        ServerHelloExtension::KeyShare(
+            KeyShareEntry::new(
+                early.selection().group().algorithm(),
+                Bytes::copy_from_slice(share.as_bytes()),
+            )
+            // invariant: a backend's share is the size of its group's share.
+            .expect("a key share of the group"),
+        ),
+    ];
+    if let Some(index) = early.psk_index() {
+        extensions.push(ServerHelloExtension::PreSharedKey(index));
+    }
+    let server_hello = ServerHello::new(
+        ProtocolVersion::TLS_1_2,
+        random,
+        *early.selection().hello().client_hello().legacy_session_id(),
+        early.selection().suite().suite(),
+        extensions,
+    )
+    // invariant: three short extensions fit the block, and a random equal to
+    // that of a HelloRetryRequest is a broken backend.
+    .expect("a ServerHello of three extensions");
+    encode(server_hello.encoded_len(), |sink| {
+        write_server_hello(sink, &server_hello);
+    })
+}
+
+fn encode_encrypted_extensions(
+    hello: &ClientHello<Bytes>,
+    resumed: bool,
+    application_protocol: Option<&ProtocolName<Bytes>>,
+    early_data: bool,
+    local: &OpaqueData<Bytes>,
+) -> Result<Bytes, InvalidExtensionBlockError> {
+    let mut extensions = Vec::new();
+    // RFC 6066 §3: the answer to a name that guided the selection, never in a
+    // resumed handshake. The selection does not say whether it used the name.
+    if !resumed && hello.server_name().is_some() {
+        extensions.push(EncryptedExtensionsExtension::ServerName);
+    }
+    if let Some(protocol) = application_protocol {
+        extensions.push(
+            EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(protocol.clone()),
+        );
+    }
+    if early_data {
+        extensions.push(EncryptedExtensionsExtension::EarlyData);
+    }
+    extensions.push(EncryptedExtensionsExtension::QuicTransportParameters(
+        local.clone(),
+    ));
+    let encrypted = EncryptedExtensions::new(extensions)?;
+    Ok(encode(encrypted.encoded_len(), |sink| {
+        write_encrypted_extensions(sink, &encrypted);
+    }))
+}
+
+fn encode_certificate<V, D, X>(certificates: &[Bytes]) -> Result<Bytes, ServerAlertError<V, D, X>> {
+    let entries = certificates
+        .iter()
+        .map(|certificate| CertificateEntry::new(certificate.clone(), Vec::new()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| ServerAlertError::CertificateEntry { source })?;
+    let certificate = Certificate::new(Bytes::new(), CertificateList::X509(entries))
+        .map_err(|source| ServerAlertError::Certificate { source })?;
+    Ok(encode(certificate.encoded_len(), |sink| {
+        write_certificate(sink, &certificate);
+    }))
+}
+
+fn encode_certificate_verify(
+    scheme: SignatureScheme,
+    signature: &Signature,
+) -> Result<Bytes, LengthOutOfRangeError> {
+    let verify = CertificateVerify::new(scheme, Bytes::copy_from_slice(signature.as_bytes()))?;
+    Ok(encode(verify.encoded_len(), |sink| {
+        write_certificate_verify(sink, &verify);
+    }))
+}
+
 fn encode(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Bytes {
     let mut encoded = Vec::with_capacity(len);
     write(&mut encoded);
@@ -644,10 +685,7 @@ async fn read_message<T, W, V, D, X>(
     limits: MessageLimits,
     hash: Option<HashAlgorithm>,
     expected: ReceivedMessageType,
-) -> Result<
-    HandshakeMessage,
-    HandshakeError<ServerAlertError<V, D, X>, <W as ServerTransport<T>>::Error>,
->
+) -> Result<HandshakeMessage, ProjectedError<T, W, V, D, X>>
 where
     W: ServerHandshakeCapability<T>,
 {
@@ -663,7 +701,7 @@ where
 async fn write_message<T, W, V, D, X>(
     io: &mut impl ReceiverAccess<Family = W>,
     message: &[u8],
-) -> Result<(), HandshakeError<ServerAlertError<V, D, X>, <W as ServerTransport<T>>::Error>>
+) -> Result<(), ProjectedError<T, W, V, D, X>>
 where
     W: ServerHandshakeCapability<T>,
 {
