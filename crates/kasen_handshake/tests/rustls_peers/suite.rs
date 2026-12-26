@@ -187,8 +187,13 @@ impl Peer {
                 continue;
             }
             moved = true;
+            let space = match level {
+                CryptoLevel::Initial => quic::Space::Initial,
+                CryptoLevel::Handshake => quic::Space::Handshake,
+                CryptoLevel::OneRtt => quic::Space::ApplicationData,
+            };
             if self.error.is_none()
-                && let Err(error) = self.connection.read_hs(&bytes)
+                && let Err(error) = self.connection.read_hs_in_space(&bytes, space)
             {
                 self.error = Some(error);
             }
@@ -356,6 +361,18 @@ mod server {
         (Arc::new(config), secrets)
     }
 
+    fn client_peer(client: &Arc<ClientConfig>) -> Peer {
+        Peer::new(
+            quic::ClientConnection::new(
+                Arc::clone(client),
+                Version::V1,
+                ServerName::try_from("example.com").unwrap(),
+                CLIENT_PARAMETERS.to_vec(),
+            )
+            .unwrap(),
+        )
+    }
+
     /// One connection between the server's function and a rustls client.
     struct Connection {
         events: Vec<Event>,
@@ -393,15 +410,7 @@ mod server {
             handshake,
             MessageLimits::default()
         )));
-        let mut peer = Peer::new(
-            quic::ClientConnection::new(
-                Arc::clone(client),
-                Version::V1,
-                ServerName::try_from("example.com").unwrap(),
-                CLIENT_PARAMETERS.to_vec(),
-            )
-            .unwrap(),
-        );
+        let mut peer = client_peer(client);
         let mut side = ServerSide {
             input: Incoming::default(),
             output: Outgoing::default(),
@@ -485,7 +494,7 @@ mod server {
     #[test]
     fn a_full_handshake_with_a_rustls_client() {
         let server = Server::new();
-        let (client, secrets) = client(None);
+        let (client, secrets) = client(Some(vec![kx_group::X25519]));
         let connection = connect(&server, &client);
         assert_eq!(check(&connection, &secrets.take()), (false, false));
         assert_eq!(
@@ -495,11 +504,61 @@ mod server {
     }
 
     #[test]
+    fn the_default_rustls_client_hello_arrives_in_parts_at_initial() {
+        use kasen_handshake::server::hello::ReadFirstClientHello;
+
+        let (client, _) = client(None);
+        let mut side = ServerSide {
+            input: Incoming::default(),
+            output: Outgoing::default(),
+            parameters: ServerParameters::default(),
+        };
+        assert!(client_peer(&client).write(&mut side.input));
+        let initial = index(CryptoLevel::Initial);
+        // Even the CRYPTO bytes alone exceed a 1200-byte datagram.
+        assert!(side.input.levels[initial].len() > 1200);
+        let rest = side.input.levels[initial].split_off(1100);
+        let mut read = pin!(LentCall::<ServerSide, _>::new(ReadFirstClientHello::new(
+            MessageLimits::default()
+        )));
+        let mut poll = |side: &mut ServerSide| {
+            let mut view = pin!(Pin::new(side).view());
+            read.as_mut()
+                .poll_with_views(view.as_mut(), &mut Context::from_waker(Waker::noop()))
+        };
+        assert!(poll(&mut side).is_pending());
+        side.input.levels[initial].extend(rest);
+        assert!(matches!(
+            poll(&mut side),
+            Poll::Ready(ControlFlow::Break(Ok(_)))
+        ));
+        assert!(side.input.levels[initial].is_empty());
+    }
+
+    #[test]
+    fn the_default_rustls_client_retries_for_x25519() {
+        // By default rustls shares only groups that this server does not take.
+        let (client, secrets) = client(None);
+        let connection = connect(&Server::new(), &client);
+        assert_eq!(check(&connection, &secrets.take()), (false, false));
+        let peer = &connection.peer.connection;
+        assert_eq!(
+            peer.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(
+            peer.negotiated_key_exchange_group().unwrap().name(),
+            kx_group::X25519.name()
+        );
+    }
+
+    #[test]
     fn a_rustls_client_retries_with_the_group_the_server_asks_for() {
         let mut server = Server::new();
         server.groups = vec![NamedGroup::SECP256R1, NamedGroup::X25519];
         server.group_preference = GroupPreference::TableOrder;
-        let (client, secrets) = client(None);
+        // Offer both groups but share only X25519, so TableOrder forces a retry.
+        let (client, secrets) = client(Some(vec![kx_group::X25519, kx_group::SECP256R1]));
         let connection = connect(&server, &client);
         assert_eq!(check(&connection, &secrets.take()), (false, false));
         let peer = &connection.peer.connection;
@@ -516,7 +575,7 @@ mod server {
     #[test]
     fn a_rustls_client_resumes_with_0_rtt() {
         let server = Server::new();
-        let (client, secrets) = client(None);
+        let (client, secrets) = client(Some(vec![kx_group::X25519]));
         let first = connect(&server, &client);
         assert_eq!(check(&first, &secrets.take()), (false, false));
         let second = connect(&server, &client);
