@@ -514,13 +514,9 @@ pub(crate) fn check_block<X: BlockEntry>(
     let mut seen = Seen::default();
     let mut len = 0;
     for extension in extensions {
-        let extension_type = extension.extension_type();
-        seen.insert(extension_type)?;
-        let data_len = extension.data_len();
-        // invariant: the value of every extension is built within the
-        // 2^16 - 1 bytes of extension data.
-        debug_assert!(data_len <= Width::U16.max(), "{extension_type:?}");
-        len = sum_lengths([len, 4, data_len]);
+        seen.insert(extension.extension_type())?;
+        // Data too long for its own length field makes the block too long.
+        len = sum_lengths([len, 4, extension.data_len()]);
     }
     LengthOutOfRangeError::check(len, range).context(invalid_extensions::LengthSnafu)?;
     Ok(len)
@@ -590,8 +586,27 @@ impl<B: Buf + SplitTo> BlockReader<B> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockReader, DuplicateExtensionError, ExtensionType, ReadExtensionBlockError, Seen,
+        BlockReader, DuplicateExtensionError, ExtensionType, InvalidExtensionBlockError,
+        ReadExtensionBlockError, Seen, alpn::codec::read_protocol_name_list, check_block,
     };
+    use crate::message::client_hello::ClientHelloExtension;
+
+    /// A list read alone may fill its length field, and with that field it is
+    /// too long for an extension.
+    #[test]
+    fn a_block_rejects_data_longer_than_its_length_field() {
+        let mut list = 65_534u16.to_be_bytes().to_vec();
+        for name_len in core::iter::repeat_n(255, 255).chain([253]) {
+            list.push(name_len);
+            list.resize(list.len() + usize::from(name_len), b'x');
+        }
+        let names = read_protocol_name_list(&mut list.as_slice()).unwrap();
+        let extension = ClientHelloExtension::ApplicationLayerProtocolNegotiation(names);
+        assert!(matches!(
+            check_block(&[extension], 0..=65_535),
+            Err(InvalidExtensionBlockError::Length { source }) if source.length() == 65_540
+        ));
+    }
 
     #[test]
     fn seen_rejects_duplicates_and_handles_many_distinct_types() {
