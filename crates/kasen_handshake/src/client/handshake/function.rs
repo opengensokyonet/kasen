@@ -126,8 +126,7 @@ where
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
 {
-    // From here to the ClientHello there is nothing to wait for, so what is
-    // checked still holds.
+    // A connection already closed takes precedence over a configuration error.
     if let Some(source) = io.with(|view| W::closed(view.into_pin())) {
         return Err(RunHandshakeError::Handshake {
             source: transport(source),
@@ -224,6 +223,11 @@ where
 
     // The first ClientHello.
     let scope = io.resumption_scope();
+    // A connection that closed during configuration may have returned an
+    // empty scope in place of its own.
+    if let Some(source) = io.with(|view| W::closed(view.into_pin())) {
+        return Err(transport(source));
+    }
     let ticket = tickets.take(&target, &scope);
     let input = ClientHelloInput {
         target,

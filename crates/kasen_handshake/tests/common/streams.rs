@@ -24,7 +24,10 @@ use nitori_io::{Read, ReadSegment, Write, WriteSegment};
 use std::{
     any::Any,
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// A failure of the receivers in memory.
@@ -118,6 +121,9 @@ impl Parameters for ServerParameters {
 
 impl Parameters for ClientParameters {
     fn connection(&mut self) -> &mut ConnectionState {
+        if self.close_requested.load(Ordering::Relaxed) && self.connection.closed.is_none() {
+            self.connection.close();
+        }
         &mut self.connection
     }
 }
@@ -244,6 +250,8 @@ impl ServerParameters {
 pub struct ClientParameters {
     pub local: Bytes,
     pub peer: Option<Bytes>,
+    /// A close requested by another holder of the connection.
+    pub(crate) close_requested: Arc<AtomicBool>,
     pub take_scope: ResumptionScope,
     pub store_scope: ResumptionScope,
     pub connection: ConnectionState,
@@ -411,7 +419,11 @@ impl ClientTransport for ClientSide {
     where
         Self: 'v,
     {
-        view.get_pin_mut().get_mut().parameters.take_scope.clone()
+        let parameters = &mut view.get_pin_mut().get_mut().parameters;
+        if parameters.connection().closed.is_some() {
+            return ResumptionScope::empty();
+        }
+        parameters.take_scope.clone()
     }
 
     fn peer<'v>(
