@@ -1,5 +1,5 @@
-// This file names only public items of the crate, by their `crate::` paths:
-// `tests/external_handshake.rs` compiles it a second time outside the crate.
+// Compiled together with handshake_io outside the crate by
+// tests/external_handshake.rs, using only the public API.
 
 use crate::{
     alert::CallsForAlert,
@@ -31,6 +31,7 @@ use crate::{
         HandshakeError, ProtocolConfiguration, ProtocolViolationError, ReturnedHandshakeError,
         RunHandshakeError,
     },
+    handshake_io::{alert, finish_handshake, transport, unless_closed},
     key_log::{KeyLog, KeyLogLabel},
     message::{
         HandshakeMessage, HandshakeType, MessageLimits, ReceivedMessageType,
@@ -42,31 +43,11 @@ use crate::{
     schedule::ResumptionSecret,
     verify::CertificateVerifier,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use bytes::Bytes;
-use core::{future::poll_fn, pin::pin, task::Poll};
 use nitori_call::{LentAccess, ReceiverAccess};
 use nitori_crypto::HashAlgorithm;
 use nitori_io::calls::{WriteAllError, WriteAllExt as _};
-
-/// What `$service`, the future of a service outside the connection, answers,
-/// unless the connection closes before it does: then the future is dropped
-/// and the function returns the connection's error. The service is polled
-/// first, and [`poll_closing`](ClientConnection::poll_closing) while it
-/// is pending.
-macro_rules! unless_closed {
-    ($io:ident, $service:expr) => {{
-        let mut service = pin!($service);
-        poll_fn(|cx| match service.as_mut().poll(cx) {
-            Poll::Ready(answer) => Poll::Ready(Ok(answer)),
-            Poll::Pending => $io
-                .with(|view| W::poll_closing(view.into_pin(), cx))
-                .map(Err),
-        })
-        .await
-        .map_err(transport)?
-    }};
-}
 
 /// Runs a client's handshake on `io`, and then keeps the session tickets the
 /// server sends until the connection closes.
@@ -150,25 +131,7 @@ where
         }
         Err(error) => (false, error),
     };
-    let error = error.map(Arc::new, |error| error);
-    let closed = io.with(|view| {
-        let mut view = view.into_pin();
-        let closed = W::closed(view.as_mut());
-        if closed.is_none() {
-            W::fail(view, &error);
-        }
-        closed
-    });
-    let source = match (closed, error) {
-        (Some(_), _) if completed => return Ok(()),
-        // The connection closed first, for a reason of its own: nobody is told
-        // what the handshake found after that.
-        (Some(source), HandshakeError::Alert { .. } | HandshakeError::ProtocolViolation { .. }) => {
-            transport(source)
-        }
-        (_, error) => error,
-    };
-    Err(RunHandshakeError::Handshake { source })
+    finish_handshake!(io, W, completed, error)
 }
 
 /// How the handshake fails with the verifier's failure `V`, before the
@@ -357,9 +320,9 @@ where
                     let message =
                         read_message(io, limits, Some(hash), &[ReceivedMessageType::Certificate])
                             .await?;
-                    unless_closed!(io, requested.certificate(&verifier, &message))
+                    unless_closed!(io, W, requested.certificate(&verifier, &message))
                 } else {
-                    unless_closed!(io, awaiting.certificate(&verifier, &message))
+                    unless_closed!(io, W, awaiting.certificate(&verifier, &message))
                 };
                 let awaiting = verified.map_err(|source| alert(source.into()))?;
                 let message = read_message(
@@ -503,14 +466,6 @@ where
             tickets.store(&target, &scope, ticket);
         }
     }
-}
-
-fn alert<F, E>(source: F) -> HandshakeError<F, E> {
-    HandshakeError::Alert { source }
-}
-
-fn transport<F, E>(source: E) -> HandshakeError<F, E> {
-    HandshakeError::Transport { source }
 }
 
 /// Collects one handshake message of a type in `expected`.

@@ -22,6 +22,7 @@ pub mod crypto;
 pub mod crypto_stream;
 pub mod extension;
 pub mod handshake;
+mod handshake_io;
 pub mod key_log;
 pub mod message;
 pub mod resumption;

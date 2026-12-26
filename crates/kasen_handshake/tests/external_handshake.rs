@@ -12,6 +12,8 @@ use kasen_handshake::*;
 
 #[path = "../src/client/handshake/function.rs"]
 mod client_function;
+#[path = "../src/handshake_io.rs"]
+mod handshake_io;
 #[path = "../src/server/handshake/function.rs"]
 mod server_function;
 

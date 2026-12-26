@@ -1,5 +1,5 @@
-// This file names only public items of the crate, by their `crate::` paths:
-// `tests/external_handshake.rs` compiles it a second time outside the crate.
+// Compiled together with handshake_io outside the crate by
+// tests/external_handshake.rs, using only the public API.
 
 use crate::{
     alert::CallsForAlert,
@@ -11,6 +11,7 @@ use crate::{
         HandshakeError, LegacySessionIdError, ProtocolConfiguration, ReturnedHandshakeError,
         RunHandshakeError,
     },
+    handshake_io::{alert, finish_handshake, transport, unless_closed},
     key_log::{KeyLog, KeyLogLabel},
     message::{
         HandshakeMessage, HelloRandom, MessageLimits, ReceivedMessageType,
@@ -52,32 +53,13 @@ use crate::{
     },
     version::ProtocolVersion,
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use bytes::Bytes;
-use core::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+use core::time::Duration;
 use nitori_call::{LentAccess, ReceiverAccess};
 use nitori_crypto::{HashAlgorithm, Random, SignatureScheme, SigningKey};
 use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 use time::UtcDateTime;
-
-/// What `$service`, the future of a service outside the connection, answers,
-/// unless the connection closes before it does: then the future is dropped
-/// and the function returns the connection's error. The service is polled
-/// first, and [`poll_closing`](ServerConnection::poll_closing) while it
-/// is pending.
-macro_rules! unless_closed {
-    ($io:ident, $service:expr) => {{
-        let mut service = pin!($service);
-        poll_fn(|cx| match service.as_mut().poll(cx) {
-            Poll::Ready(answer) => Poll::Ready(Ok(answer)),
-            Poll::Pending => $io
-                .with(|view| W::poll_closing(view.into_pin(), cx))
-                .map(Err),
-        })
-        .await
-        .map_err(transport)?
-    }};
-}
 
 /// Runs a server's handshake on `io`, from the first ClientHello to the last
 /// session ticket the ticket policy issues.
@@ -177,25 +159,7 @@ where
         },
         Err(error) => (false, error),
     };
-    let error = error.map(Arc::new, |error| error);
-    let closed = io.with(|view| {
-        let mut view = view.into_pin();
-        let closed = W::closed(view.as_mut());
-        if closed.is_none() {
-            W::fail(view, &error);
-        }
-        closed
-    });
-    let source = match (closed, error) {
-        (Some(_), _) if completed => return Ok(()),
-        // The connection closed first, for a reason of its own: nobody is told
-        // what the handshake found after that.
-        (Some(source), HandshakeError::Alert { .. } | HandshakeError::ProtocolViolation { .. }) => {
-            transport(source)
-        }
-        (_, error) => error,
-    };
-    Err(RunHandshakeError::Handshake { source })
+    finish_handshake!(io, W, completed, error)
 }
 
 /// How the handshake fails, before the failure is shared.
@@ -266,10 +230,14 @@ where
             .await
             .map_err(|error| error.map(ServerAlertError::from, W::convert_read_error))?,
     };
-    let accepted = unless_closed!(io, layers.open(AcceptedHello::from_first(first, ()), None))
-        .map_err(|source| alert(ServerAlertError::Layers { source }))?;
+    let accepted = unless_closed!(
+        io,
+        W,
+        layers.open(AcceptedHello::from_first(first, ()), None)
+    )
+    .map_err(|source| alert(ServerAlertError::Layers { source }))?;
     let hello = CheckedClientHello::check(accepted)?;
-    let selected = unless_closed!(io, targets.select(hello.client_hello()))
+    let selected = unless_closed!(io, W, targets.select(hello.client_hello()))
         .map_err(|source| alert(ServerAlertError::Target { source }))?;
     let outcome = Selection::check(&backend, hello, selected, &choice)
         .map_err(|source| alert(source.into()))?;
@@ -290,8 +258,9 @@ where
                     source: source.into(),
                 },
             )?;
-            let accepted = unless_closed!(io, layers.open(hello, Some(request.hello().accepted())))
-                .map_err(|source| alert(ServerAlertError::Layers { source }))?;
+            let accepted =
+                unless_closed!(io, W, layers.open(hello, Some(request.hello().accepted())))
+                    .map_err(|source| alert(ServerAlertError::Layers { source }))?;
             request
                 .check_retried(&retry, CheckedClientHello::check(accepted)?)
                 .map_err(|source| alert(source.into()))?
@@ -309,7 +278,7 @@ where
     // The offered ticket. A binder that does not match ends the handshake.
     let psk_dhe = selection.hello().psk_dhe();
     let opened = match selection.hello().offered_psks() {
-        Some(offered) => unless_closed!(io, tickets.open(offered)),
+        Some(offered) => unless_closed!(io, W, tickets.open(offered)),
         None => None,
     };
     let scope = io.resumption_scope();
@@ -338,6 +307,7 @@ where
         ResumptionDecision::Verified(resumption) => {
             let admission = unless_closed!(
                 io,
+                W,
                 resumption.admit_early_data(&negotiated, &clock, settings.ticket_age_tolerance)
             );
             (admission.secret, admission.zero_rtt)
@@ -478,7 +448,7 @@ where
         write_message(io, &encoded).await?;
         handshake = handshake.add(&encoded);
         let content = handshake.certificate_verify_content();
-        let signature = unless_closed!(io, presented.sign(content.as_bytes()))
+        let signature = unless_closed!(io, W, presented.sign(content.as_bytes()))
             .map_err(|source| alert(ServerAlertError::Signing { source }))?;
         let verify = CertificateVerify::new(
             presented.scheme(),
@@ -573,7 +543,7 @@ where
     // The nonces of a connection's tickets differ (RFC 9846 §4.7.1).
     let mut count: u64 = 0;
     while remaining(clock.now()).is_some()
-        && let Some(slot) = unless_closed!(io, issuing.next())
+        && let Some(slot) = unless_closed!(io, W, issuing.next())
     {
         // invariant: eight bytes are within the 255 of a nonce.
         let nonce = TicketNonce::new(Bytes::copy_from_slice(&count.to_be_bytes()))
@@ -591,7 +561,7 @@ where
         let Some(left) = remaining(clock.now()) else {
             break;
         };
-        let ticket = match unless_closed!(io, slot.seal(psk, &nonce, ticket_age_add, left)) {
+        let ticket = match unless_closed!(io, W, slot.seal(psk, &nonce, ticket_age_add, left)) {
             Ok(ticket) => ticket,
             Err(source) => {
                 failures.ticket_issue_failed(TicketIssueError::Seal { source });
@@ -666,14 +636,6 @@ fn encode(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Bytes {
     let mut encoded = Vec::with_capacity(len);
     write(&mut encoded);
     Bytes::from(encoded)
-}
-
-fn alert<F, E>(source: F) -> HandshakeError<F, E> {
-    HandshakeError::Alert { source }
-}
-
-fn transport<F, E>(source: E) -> HandshakeError<F, E> {
-    HandshakeError::Transport { source }
 }
 
 /// Collects one handshake message of the type `expected`.
