@@ -305,15 +305,14 @@ fn ticket_expiry_and_the_age_on_the_wire_use_the_same_time() {
     let suites = [CipherSuite::TLS_AES_128_GCM_SHA256];
     let mut first = sent_with(&suites, &clock, true, b"h3", true);
     let hello = read_client_hello(&mut first.encoded).unwrap();
-    let psk = hello.pre_shared_key();
-    let early = hello
-        .extensions()
-        .contains(&ClientHelloExtension::EarlyData);
-    assert_eq!(early, psk.is_some());
-    assert_eq!(first.early_data.is_some(), early);
-    if let Some(psk) = psk {
-        assert!(psk.identities()[0].obfuscated_ticket_age() < 600_000);
-    }
+    let psk = hello.pre_shared_key().unwrap();
+    assert_eq!(psk.identities()[0].obfuscated_ticket_age(), 599_999);
+    assert!(
+        hello
+            .extensions()
+            .contains(&ClientHelloExtension::EarlyData)
+    );
+    assert!(first.early_data.is_some());
     assert_eq!(clock.reads.get(), 1);
 }
 
