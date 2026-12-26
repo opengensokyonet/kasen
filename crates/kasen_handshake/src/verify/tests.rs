@@ -423,6 +423,61 @@ fn the_ids_of_the_logs_are_those_of_the_list() {
 }
 
 #[test]
+fn the_embedded_sct_list_must_fill_its_octet_string() {
+    use super::Transparency as _;
+    use crate::{
+        alert::CallsForAlert as _,
+        extension::signed_certificate_timestamp::codec::ReadSignedCertificateTimestampListError,
+        vector::ReadBoundedVectorError,
+    };
+    let policy = policy();
+    let issuer = spki(INTERMEDIATE);
+    policy.check(&AwsLcBackend, LEAF, issuer, at(NOW)).unwrap();
+
+    // In this leaf the list starts at byte 857. End it after two complete
+    // SCTs, leaving the third inside the OCTET STRING but outside the list.
+    let mut leaf = LEAF.to_vec();
+    assert_eq!(leaf[857..859], 367u16.to_be_bytes());
+    leaf[857..859].copy_from_slice(&240u16.to_be_bytes());
+    let error = policy
+        .check(&AwsLcBackend, &leaf, issuer, at(NOW))
+        .unwrap_err();
+    assert_eq!(error.alert(), AlertDescription::BAD_CERTIFICATE);
+    let TransparencyError::MalformedTimestampList {
+        source:
+            ReadSignedCertificateTimestampListError::List {
+                source: ReadBoundedVectorError::Range { source },
+            },
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        (source.length(), source.min(), source.max()),
+        (240, 367, 367)
+    );
+}
+
+#[test]
+fn an_unknown_sct_version_skips_only_that_timestamp() {
+    use super::Transparency as _;
+    let mut leaf = LEAF.to_vec();
+    // The first SCT follows the list length and its own length.
+    assert_eq!(leaf[861], 0);
+    leaf[861] = 0xff;
+    let error = policy()
+        .check(&AwsLcBackend, &leaf, spki(INTERMEDIATE), at(NOW))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TransparencyError::NotEnoughTimestamps {
+            valid: 2,
+            required: 3
+        }
+    ));
+}
+
+#[test]
 fn an_sct_counts_only_with_its_signature() {
     use super::Transparency as _;
     let policy = policy();

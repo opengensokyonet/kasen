@@ -18,7 +18,10 @@ use crate::alert::{AlertDescription, CallsForAlert};
 use crate::clock::elapsed;
 use crate::extension::signed_certificate_timestamp::codec::{
     ReadSignedCertificateTimestampListError, read_signed_certificate_timestamp_list,
+    read_signed_certificate_timestamp_list_error::ListSnafu,
 };
+use crate::vector::{ExcessBytesError, LengthOutOfRangeError, ReadBoundedVectorError};
+use crate::width::Width;
 use alloc::sync::Arc;
 use alloc::{string::String, vec::Vec};
 use core::{fmt, time::Duration};
@@ -324,9 +327,20 @@ impl<C: Hash + SignatureVerify, Y: Synchronization> super::Transparency<C>
         issuer_key_hash.update(issuer_spki);
         let issuer_key_hash = issuer_key_hash.finish();
         let mut counted: Vec<&CtLog> = Vec::new();
-        if let Some(list_bytes) = leaf.timestamps {
-            let timestamps = read_signed_certificate_timestamp_list(&mut { list_bytes })
+        if let Some(mut list_bytes) = leaf.timestamps {
+            let encoded_len = list_bytes.len();
+            let timestamps = read_signed_certificate_timestamp_list(&mut list_bytes)
                 .context(MalformedTimestampListSnafu)?;
+            // The OCTET STRING holds exactly one list (RFC 6962 §3.3).
+            // Its size fixes the only valid value of the list length field.
+            if let Err(excess) = ExcessBytesError::check(list_bytes.len()) {
+                let expected = encoded_len - Width::U16.len();
+                let declared = expected - excess.excess().get();
+                LengthOutOfRangeError::check(declared, expected..=expected)
+                    .map_err(ReadBoundedVectorError::from)
+                    .context(ListSnafu)
+                    .context(MalformedTimestampListSnafu)?;
+            }
             for serialized in timestamps.timestamps() {
                 let Some(sct) = Sct::parse(serialized) else {
                     continue;
