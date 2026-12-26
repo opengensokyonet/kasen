@@ -1,6 +1,6 @@
 use super::{
-    ClientHelloKey, Issuing, Opened, Resumable, SealTicketError, TableFullPolicy, TicketPolicy,
-    TicketSlot, ZeroRttOnceTicketTable,
+    ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, SealTicketError,
+    TableFullPolicy, TicketPolicy, TicketSlot, ZeroRttOnceTicketTable,
 };
 use crate::{
     cipher_suite::CipherSuite,
@@ -62,6 +62,11 @@ fn psk(byte: u8) -> ResumptionPsk {
     ResumptionPsk::new(Secret::new(&[byte; 32]).unwrap())
 }
 
+/// What a handshake without a limit gives.
+fn no_limit() -> RemainingResumption {
+    RemainingResumption::at(UtcDateTime::UNIX_EPOCH, UtcDateTime::UNIX_EPOCH, None).unwrap()
+}
+
 fn offered(identities: &[&[u8]]) -> OfferedPsks<Vec<u8>> {
     OfferedPsks::new(
         identities
@@ -84,7 +89,7 @@ fn issue(table: &Table, byte: u8) -> Bytes {
     let mut issuing = table.issuing(&session(table.clock.now()));
     let slot = now(issuing.next()).unwrap();
     let nonce = TicketNonce::new([byte]).unwrap();
-    now(slot.seal(psk(byte), &nonce, 0x0102_0304))
+    now(slot.seal(psk(byte), &nonce, 0x0102_0304, no_limit()))
         .unwrap()
         .ticket()
         .clone()
@@ -99,8 +104,8 @@ fn each_connection_gets_the_configured_number_of_tickets() {
     let second = now(issuing.next()).unwrap();
     assert!(now(issuing.next()).is_none());
     let nonce = TicketNonce::new([0]).unwrap();
-    let a = now(first.seal(psk(1), &nonce, 1)).unwrap();
-    let b = now(second.seal(psk(2), &nonce, 2)).unwrap();
+    let a = now(first.seal(psk(1), &nonce, 1, no_limit())).unwrap();
+    let b = now(second.seal(psk(2), &nonce, 2, no_limit())).unwrap();
     assert_ne!(a.ticket(), b.ticket());
     assert_eq!(a.ticket().len(), 16);
     assert_eq!(a.lifetime().seconds(), 3600);
@@ -174,7 +179,7 @@ fn a_full_table_refuses_until_tickets_expire() {
     .unwrap();
     let nonce = TicketNonce::new([0]).unwrap();
     assert!(matches!(
-        now(slot.seal(psk(2), &nonce, 0)),
+        now(slot.seal(psk(2), &nonce, 0, no_limit())),
         Err(SealTicketError::TableFull)
     ));
     clock.advance(Duration::from_secs(3600)).unwrap();
@@ -211,7 +216,7 @@ fn max_resumption_lifetime_clamps_ticket_lifetime_and_stops_past_window() {
     clk.advance(Duration::from_secs(4000)).unwrap();
     let mut issuing = policy.issuing(&session(start));
     let slot = now(issuing.next()).unwrap();
-    let ticket = now(slot.seal(psk(1), &TicketNonce::new([1]).unwrap(), 1)).unwrap();
+    let ticket = now(slot.seal(psk(1), &TicketNonce::new([1]).unwrap(), 1, no_limit())).unwrap();
     assert_eq!(ticket.lifetime().seconds(), 1000);
 
     // Ticket opens before the absolute window expires.
@@ -229,9 +234,28 @@ fn max_resumption_lifetime_clamps_ticket_lifetime_and_stops_past_window() {
     clk.advance(Duration::from_secs(8 * 86_400)).unwrap();
     let mut issuing = unlimited.issuing(&session(start));
     let slot = now(issuing.next()).unwrap();
-    let ticket = now(slot.seal(psk(2), &TicketNonce::new([2]).unwrap(), 2)).unwrap();
+    let ticket = now(slot.seal(psk(2), &TicketNonce::new([2]).unwrap(), 2, no_limit())).unwrap();
     assert_eq!(ticket.lifetime().seconds(), 3600);
     assert!(now(unlimited.open(&offered(&[ticket.ticket()]))).is_some());
+}
+
+/// The entry keeps the lifetime of the ticket, which is what the handshake
+/// said remains when that is the shortest.
+#[test]
+fn a_table_keeps_a_ticket_no_longer_than_what_remains() {
+    let clk = clock();
+    let table = table(&clk, true, 1);
+    let start = clk.now();
+    let remaining = RemainingResumption::at(start, start, Some(Duration::from_secs(10))).unwrap();
+    let slot = now(table.issuing(&session(start)).next()).unwrap();
+    let ticket = now(slot.seal(psk(1), &TicketNonce::new([1]).unwrap(), 1, remaining)).unwrap();
+    assert_eq!(ticket.lifetime().seconds(), 10);
+
+    clk.advance(Duration::from_secs(9)).unwrap();
+    let (_, opened) = now(table.open(&offered(&[ticket.ticket()]))).unwrap();
+    assert_eq!(opened.state().lifetime, ticket.lifetime());
+    clk.advance(Duration::from_secs(1)).unwrap();
+    assert!(now(table.open(&offered(&[ticket.ticket()]))).is_none());
 }
 
 #[test]
@@ -254,7 +278,7 @@ fn evict_oldest_replaces_oldest_entry_and_handles_zero_capacity() {
         .next())
     .unwrap();
     assert!(matches!(
-        now(slot.seal(psk(4), &TicketNonce::new([4]).unwrap(), 4)),
+        now(slot.seal(psk(4), &TicketNonce::new([4]).unwrap(), 4, no_limit())),
         Err(SealTicketError::TableFull)
     ));
 }
@@ -307,7 +331,7 @@ fn zero_lifetime_and_rollback_with_zero_window_do_not_fail_open_or_evict() {
     let mut issuing = raced.issuing(&session(start));
     let slot = now(issuing.next()).unwrap();
     clk.advance(Duration::from_secs(10)).unwrap();
-    let sealed = now(slot.seal(psk(3), &TicketNonce::new([3]).unwrap(), 3)).unwrap();
+    let sealed = now(slot.seal(psk(3), &TicketNonce::new([3]).unwrap(), 3, no_limit())).unwrap();
     assert_eq!(sealed.lifetime().seconds(), 0);
     // Reset clock within `kept`'s window (issued at `start`, limit 10s -> at start+5s still valid).
     clk.set(start + Duration::from_secs(5));
@@ -343,7 +367,10 @@ fn issue_for(table: &Table, authenticated_at: UtcDateTime) -> Bytes {
     let mut issuing = table.issuing(&session(authenticated_at));
     let slot = now(issuing.next()).unwrap();
     let nonce = TicketNonce::new([0]).unwrap();
-    now(slot.seal(psk(0), &nonce, 0)).unwrap().ticket().clone()
+    now(slot.seal(psk(0), &nonce, 0, no_limit()))
+        .unwrap()
+        .ticket()
+        .clone()
 }
 
 fn opens(table: &Table, ticket: &Bytes) -> bool {
@@ -382,7 +409,7 @@ fn a_sweep_uses_the_window_of_the_sealing_table() {
     // Without a window, the table stays full.
     let slot = now(unlimited.issuing(&session(start)).next()).unwrap();
     assert!(matches!(
-        now(slot.seal(psk(2), &TicketNonce::new([0]).unwrap(), 0)),
+        now(slot.seal(psk(2), &TicketNonce::new([0]).unwrap(), 0, no_limit())),
         Err(SealTicketError::TableFull)
     ));
     let new = issue_for(&limited, start);
@@ -447,7 +474,7 @@ fn a_lifetime_past_the_range_of_time_does_not_expire() {
     clk.set(UtcDateTime::MAX);
     let slot = now(table.issuing(&session(clk.now())).next()).unwrap();
     assert!(matches!(
-        now(slot.seal(psk(2), &TicketNonce::new([0]).unwrap(), 0)),
+        now(slot.seal(psk(2), &TicketNonce::new([0]).unwrap(), 0, no_limit())),
         Err(SealTicketError::TableFull)
     ));
     assert!(opens(&table, &ticket));

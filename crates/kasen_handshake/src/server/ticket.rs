@@ -203,6 +203,11 @@ pub trait TicketSlot {
     /// `ticket_age_add`: for a stateless ticket, encrypts them into the
     /// ticket; for a stateful one, stores them under the ticket.
     ///
+    /// `remaining` is how long the session may still be resumed. The client is
+    /// told no longer lifetime than that, and a shorter one when sealing takes
+    /// time, so a policy that keeps the ticket's lifetime caps it with
+    /// [`RemainingResumption::cap`].
+    ///
     /// The future may be dropped before it answers, when the connection
     /// closes. The ticket is not sent then.
     fn seal<N: AsRef<[u8]>>(
@@ -210,6 +215,7 @@ pub trait TicketSlot {
         psk: ResumptionPsk,
         nonce: &TicketNonce<N>,
         ticket_age_add: u32,
+        remaining: RemainingResumption,
     ) -> Self::Sealing;
 }
 
@@ -301,13 +307,13 @@ const TICKET_LEN: usize = 16;
 /// they admit 0-RTT.
 ///
 /// Each connection gets a fixed number of tickets with a fixed lifetime,
-/// capped by the remaining `max_resumption_lifetime` since the session's
-/// original full authentication (7 days by default). Opening finds the first
-/// offered identity that names an entry that has not expired; it does not
-/// spend the ticket, so a ticket resumes without 0-RTT until it expires.
-/// Admitting 0-RTT removes the entry, so that a ticket admits 0-RTT once at
-/// most; it admits only when the ticket allows 0-RTT. Clones share the
-/// table, which holds at most a fixed number of entries: past it, after
+/// capped by what remains of `max_resumption_lifetime` since the session's
+/// original full authentication (7 days by default), both the table's own and
+/// the handshake's. Opening finds the first offered identity that names an
+/// entry that has not expired; it does not spend the ticket, so a ticket
+/// resumes without 0-RTT until it expires. Admitting 0-RTT removes the entry,
+/// so that a ticket admits 0-RTT once at most; it admits only when the ticket
+/// allows 0-RTT. Clones share the table, which holds at most a fixed number of entries: past it, after
 /// sweeping expired ones, behavior is governed by [`TableFullPolicy`]
 /// (skipping and returning [`SealTicketError::TableFull`] by default).
 ///
@@ -673,13 +679,19 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TicketSlot
         psk: ResumptionPsk,
         _nonce: &TicketNonce<N>,
         ticket_age_add: u32,
+        remaining: RemainingResumption,
     ) -> Self::Sealing {
-        ready(self.store(psk, ticket_age_add))
+        ready(self.store(psk, ticket_age_add, remaining))
     }
 }
 
 impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R, K, Y, S> {
-    fn store(self, psk: ResumptionPsk, ticket_age_add: u32) -> Result<Ticket, SealTicketError> {
+    fn store(
+        self,
+        psk: ResumptionPsk,
+        ticket_age_add: u32,
+        remaining: RemainingResumption,
+    ) -> Result<Ticket, SealTicketError> {
         let settings = self.table.settings;
         let now = self.table.clock.now();
         let lifetime = RemainingResumption::at(
@@ -687,7 +699,7 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
             now,
             settings.max_resumption_lifetime,
         )
-        .map(|remaining| remaining.cap(settings.lifetime))
+        .map(|of_table| remaining.cap(of_table.cap(settings.lifetime)))
         .filter(|lifetime| lifetime.seconds() != 0);
         let Some(lifetime) = lifetime else {
             // If the configured lifetime is zero or the absolute resumption

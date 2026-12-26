@@ -45,8 +45,8 @@ use kasen_handshake::{
         peer::NoCertificateRequest,
         targets::{SelectedTarget, TargetSelection},
         ticket::{
-            ClientHelloKey, Issuing, Opened, Resumable, Ticket, TicketPolicy, TicketSlot,
-            TicketState,
+            ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, Ticket, TicketPolicy,
+            TicketSlot, TicketState,
         },
     },
     verify::{CertificateVerifier, SubjectPublicKey},
@@ -283,8 +283,9 @@ impl<S: TicketSlot> TicketSlot for Held<S> {
         psk: ResumptionPsk,
         nonce: &TicketNonce<N>,
         ticket_age_add: u32,
+        remaining: RemainingResumption,
     ) -> Self::Sealing {
-        let sealing = self.inner.seal(psk, nonce, ticket_age_add);
+        let sealing = self.inner.seal(psk, nonce, ticket_age_add, remaining);
         self.holding.request(Service::Sealing, sealing)
     }
 }

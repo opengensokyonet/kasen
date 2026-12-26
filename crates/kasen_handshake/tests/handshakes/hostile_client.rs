@@ -7,7 +7,9 @@ use kasen_handshake::{
     extension::pre_shared_key::{OfferedPsks, PskBinderEntry, PskIdentity},
     message::codec::ReadHandshakeMessageError,
     schedule::ResumptionPsk,
-    server::ticket::{Issuing as _, Resumable, TicketPolicy as _, TicketSlot as _},
+    server::ticket::{
+        Issuing as _, RemainingResumption, Resumable, TicketPolicy as _, TicketSlot as _,
+    },
 };
 use nitori_crypto::Secret;
 
@@ -145,6 +147,7 @@ pub(super) fn ticket(endpoints: &Endpoints, case: &Case) -> Bytes {
         ResumptionPsk::new(Secret::new(&PSK).unwrap()),
         &nonce,
         AGE_ADD,
+        RemainingResumption::at(now(), now(), None).unwrap(),
     ))
     .expect("a ticket");
     assert!(sealed.early_data());

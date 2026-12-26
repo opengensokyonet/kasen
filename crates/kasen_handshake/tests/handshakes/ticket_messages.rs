@@ -10,10 +10,13 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use kasen_handshake::{
+    clock::Clock as _,
     extension::pre_shared_key::{OfferedPsks, PskIndex},
     message::new_session_ticket::{NewSessionTicket, TicketNonce, codec::read_new_session_ticket},
     schedule::ResumptionPsk,
-    server::ticket::{Issuing, Resumable, TableOpened, Ticket, TicketPolicy, TicketSlot},
+    server::ticket::{
+        Issuing, RemainingResumption, Resumable, TableOpened, Ticket, TicketPolicy, TicketSlot,
+    },
 };
 
 /// Runs one connection of a server with `$backend`, `$tickets` and
@@ -124,32 +127,37 @@ fn a_ticket_without_an_age_add_is_skipped_and_reported() {
 }
 
 /// A policy whose tickets take time to seal: the seconds given, one ticket
-/// after the other.
+/// after the other. The clock is set back for negative ones.
 struct SlowPolicy {
     clock: Arc<ManualClock<MutexSynchronization>>,
-    seconds: &'static [u64],
+    seconds: &'static [i64],
     asked: Arc<AtomicUsize>,
 }
 
 struct SlowIssuing {
     clock: Arc<ManualClock<MutexSynchronization>>,
-    seconds: core::slice::Iter<'static, u64>,
+    seconds: core::slice::Iter<'static, i64>,
     asked: Arc<AtomicUsize>,
 }
 
 struct SlowSlot {
     clock: Arc<ManualClock<MutexSynchronization>>,
-    seconds: u64,
+    seconds: i64,
 }
 
 impl TicketSlot for SlowSlot {
     type Error = !;
     type Sealing = Ready<Result<Ticket, !>>;
 
-    fn seal<N: AsRef<[u8]>>(self, _: ResumptionPsk, _: &TicketNonce<N>, _: u32) -> Self::Sealing {
-        self.clock
-            .advance(Duration::from_secs(self.seconds))
-            .unwrap();
+    fn seal<N: AsRef<[u8]>>(
+        self,
+        _: ResumptionPsk,
+        _: &TicketNonce<N>,
+        _: u32,
+        _: RemainingResumption,
+    ) -> Self::Sealing {
+        let sealed_at = self.clock.now() + time::Duration::seconds(self.seconds);
+        self.clock.set(sealed_at);
         let ticket = Bytes::from_static(&[0x11; 16]);
         ready(Ok(Ticket::new(TicketLifetime::MAX, ticket, false).unwrap()))
     }
@@ -188,7 +196,7 @@ impl TicketPolicy<&'static str> for SlowPolicy {
 
 /// The lifetimes of the tickets of a [`SlowPolicy`] in a server that resumes
 /// for `limit` seconds, and how often the policy was asked for one.
-fn slow_tickets(limit: u64, seconds: &'static [u64]) -> (Vec<u32>, usize) {
+fn slow_tickets(limit: u64, seconds: &'static [i64]) -> (Vec<u32>, usize) {
     let endpoints = Endpoints::new();
     let asked = Arc::new(AtomicUsize::new(0));
     let tickets = tickets_of!(
@@ -217,6 +225,12 @@ fn slow_tickets(limit: u64, seconds: &'static [u64]) -> (Vec<u32>, usize) {
 #[test]
 fn the_time_to_seal_a_ticket_counts() {
     assert_eq!(slow_tickets(1000, &[400, 500, 100, 0]), (vec![600, 100], 3));
+}
+
+/// A clock set back during sealing does not lengthen what the policy was told.
+#[test]
+fn a_ticket_lives_no_longer_than_its_policy_was_told() {
+    assert_eq!(slow_tickets(1000, &[400, -200]), (vec![600, 600], 3));
 }
 
 /// The policy is not asked for a ticket that could not be used.

@@ -12,8 +12,8 @@ use kasen_handshake::{
     message::new_session_ticket::{TicketLifetime, TicketNonce},
     schedule::ResumptionPsk,
     server::ticket::{
-        ClientHelloKey, Issuing, Opened, Resumable, SealTicketError, Ticket, TicketPolicy,
-        TicketSlot, TicketState,
+        ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, SealTicketError, Ticket,
+        TicketPolicy, TicketSlot, TicketState,
     },
 };
 use nitori_crypto::{
@@ -239,6 +239,7 @@ impl TicketSlot for SingleSlot {
         psk: ResumptionPsk,
         _nonce: &TicketNonce<N>,
         ticket_age_add: u32,
+        _remaining: RemainingResumption,
     ) -> Self::Sealing {
         let id = Bytes::from_static(&[0x42; 16]);
         let state = TicketState {

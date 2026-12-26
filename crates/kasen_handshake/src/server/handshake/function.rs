@@ -587,7 +587,11 @@ where
             }
         };
         let psk = resumption.ticket_psk(&nonce);
-        let ticket = match unless_closed!(io, slot.seal(psk, &nonce, ticket_age_add)) {
+        // Waiting for the slot may have taken time.
+        let Some(left) = remaining(clock.now()) else {
+            break;
+        };
+        let ticket = match unless_closed!(io, slot.seal(psk, &nonce, ticket_age_add, left)) {
             Ok(ticket) => ticket,
             Err(source) => {
                 failures.ticket_issue_failed(TicketIssueError::Seal { source });
@@ -606,7 +610,7 @@ where
             false => Vec::new(),
         };
         let message = NewSessionTicket::new(
-            remaining.cap(ticket.lifetime()),
+            remaining.cap(left.cap(ticket.lifetime())),
             ticket_age_add,
             nonce,
             ticket.ticket().clone(),

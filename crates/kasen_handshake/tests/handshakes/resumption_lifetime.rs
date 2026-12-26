@@ -248,7 +248,9 @@ fn the_server_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_windo
         extension::pre_shared_key::{OfferedPsks, PskIndex},
         message::new_session_ticket::TicketNonce,
         schedule::ResumptionPsk,
-        server::ticket::{Issuing, Resumable, Ticket, TicketPolicy, TicketSlot},
+        server::ticket::{
+            Issuing, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
+        },
     };
 
     struct LongTicketPolicy;
@@ -264,6 +266,7 @@ fn the_server_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_windo
             _psk: ResumptionPsk,
             _nonce: &TicketNonce<N>,
             _ticket_age_add: u32,
+            _remaining: RemainingResumption,
         ) -> Self::Sealing {
             // Policy tries to issue a 7-day ticket regardless of remaining window.
             ready(Ok(Ticket::new(
@@ -439,7 +442,9 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
         extension::pre_shared_key::{OfferedPsks, PskIndex},
         message::new_session_ticket::TicketNonce,
         schedule::ResumptionPsk,
-        server::ticket::{Issuing, Resumable, Ticket, TicketPolicy, TicketSlot},
+        server::ticket::{
+            Issuing, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
+        },
     };
 
     struct ZeroThenValidPolicy;
@@ -455,6 +460,7 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
             _psk: ResumptionPsk,
             _nonce: &TicketNonce<N>,
             _ticket_age_add: u32,
+            _remaining: RemainingResumption,
         ) -> Self::Sealing {
             ready(Ok(Ticket::new(
                 TicketLifetime::new(self.0).unwrap(),
@@ -561,4 +567,41 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
         )
         .unwrap();
     assert_eq!(stored.lifetime.seconds(), 600);
+}
+
+/// The lifetimes the client keeps for the tickets of two connections, the
+/// second made once the first's ticket has expired, with a table that holds
+/// one ticket for `table_seconds` and a handshake that allows resumption for
+/// `limit_seconds`.
+fn lifetimes_from_a_table_of_one(table_seconds: u32, limit_seconds: u64) -> [Option<u32>; 2] {
+    let mut endpoints = endpoints_with_max_resumption(table_seconds, None);
+    endpoints.server_tickets = ZeroRttOnceTicketTable::new(
+        AwsLcBackend,
+        Arc::clone(&endpoints.clock),
+        1,
+        TicketLifetime::new(table_seconds).unwrap(),
+        true,
+        1,
+    );
+    let target = ServerTarget::from_host_name("example.com").unwrap();
+    let scope = ResumptionScope::empty();
+    let limit = Duration::from_secs(limit_seconds);
+    let shorter = Duration::from_secs(limit_seconds.min(table_seconds.into()));
+    core::array::from_fn(|_| {
+        let connection = connect_with_settings(&endpoints, Some(limit));
+        assert!(matches!(connection.server_end, Some(Ok(()))));
+        let ticket = endpoints.client_tickets.take(&target, &scope);
+        endpoints.clock.advance(shorter).unwrap();
+        ticket.map(|ticket| ticket.lifetime.seconds())
+    })
+}
+
+#[test]
+fn the_table_drops_a_ticket_when_its_announced_lifetime_ends() {
+    assert_eq!(lifetimes_from_a_table_of_one(3600, 10), [Some(10); 2]);
+}
+
+#[test]
+fn a_shorter_lifetime_of_the_table_stays() {
+    assert_eq!(lifetimes_from_a_table_of_one(10, 3600), [Some(10); 2]);
 }
