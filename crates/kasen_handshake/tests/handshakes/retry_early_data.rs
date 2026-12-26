@@ -1,12 +1,64 @@
-//! 0-RTT across a HelloRetryRequest, against a server that claims to accept
-//! it anyway.
+//! 0-RTT across a HelloRetryRequest.
 
 use super::*;
 use kasen_handshake::{
     extension::ExtensionType,
     key_log::{KeyLog, KeyLogLabel},
+    message::server_hello::{
+        HelloRetryRequest, HelloRetryRequestExtension, codec::write_hello_retry_request,
+    },
 };
 use nitori_crypto::{Hkdf as _, Hmac as _, RunningHash as _, Secret};
+
+#[test]
+fn a_retry_with_only_supported_versions_stops_0_rtt_before_the_second_hello() {
+    let endpoints = Endpoints::new();
+    connect!(&endpoints, Wire::new(), "example.com", unchanged);
+
+    let mut wire = Wire::new();
+    let request = HelloRetryRequest::<Bytes>::new(
+        ProtocolVersion::TLS_1_2,
+        LegacySessionId::EMPTY,
+        CipherSuite::TLS_AES_128_GCM_SHA256,
+        vec![HelloRetryRequestExtension::SupportedVersions(
+            ProtocolVersion::TLS_1_3,
+        )],
+    )
+    .unwrap();
+    write_hello_retry_request(
+        &mut wire.server.output.levels[index(CryptoLevel::Initial)],
+        &request,
+    );
+    let client = client_handshake!(&endpoints, "example.com");
+    let mut client = pin!(LentCall::<ClientSide, _>::new(Connect::new(client)));
+    let run = run(
+        &mut wire,
+        |_| Poll::<ControlFlow<(), ()>>::Pending,
+        |wire| {
+            let mut side = pin!(Pin::new(&mut wire.client).view());
+            client
+                .as_mut()
+                .poll_with_views(side.as_mut(), &mut Context::from_waker(Waker::noop()))
+        },
+        unchanged,
+    );
+    assert!(run.client_end.is_none());
+    assert!(matches!(
+        run.client_events.first(),
+        Some(ClientEvent::EarlyDataOffered(_))
+    ));
+    assert_eq!(wire.seen(Sender::Client, HandshakeType::CLIENT_HELLO), 2);
+    assert_eq!(
+        wire.client.parameters.connection.log,
+        [
+            "local",
+            "ClientHello",
+            "early data",
+            "reject early data",
+            "ClientHello"
+        ]
+    );
+}
 
 /// The server's handshake traffic secret, as its key log receives it.
 #[derive(Default)]

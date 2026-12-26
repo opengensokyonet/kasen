@@ -373,18 +373,59 @@ fn a_retry_request_without_supported_versions_misses_an_extension() {
 #[test]
 fn a_retry_request_that_changes_nothing_it_may_is_refused() {
     use CheckReplyError::HelloRetryRequest;
-    assert!(matches!(
-        reply_error(false, retry(AES_128, None, false)),
-        HelloRetryRequest {
-            source: RetryRequestError::RetryWithoutChange
-        }
-    ));
+    for (ticket, early_data) in [(false, true), (true, false)] {
+        let first = sent(ticket, b"h3", early_data).sent;
+        assert_eq!(first.ticket().is_some(), ticket);
+        assert!(!first.offered().has_extension(ExtensionType::EARLY_DATA));
+        assert!(matches!(
+            first.check_reply(&retry(AES_128, None, false)),
+            Err(HelloRetryRequest {
+                source: RetryRequestError::RetryWithoutChange
+            })
+        ));
+    }
     assert!(matches!(
         reply_error(false, retry(AES_128, Some(X25519), false)),
         HelloRetryRequest {
             source: RetryRequestError::RetryGroup { .. }
         }
     ));
+}
+
+#[test]
+fn a_retry_can_withdraw_early_data_alone() {
+    let mut first = sent(true, b"h3", true);
+    let original = read_client_hello(&mut first.encoded).unwrap();
+    assert!(
+        original
+            .extensions()
+            .contains(&ClientHelloExtension::EarlyData)
+    );
+    let Ok(ServerReply::HelloRetryRequest(checked)) =
+        first.sent.check_reply(&retry(AES_128, None, false))
+    else {
+        panic!("a HelloRetryRequest");
+    };
+    assert!(checked.requested_group().is_none());
+    assert!(!checked.has_cookie());
+
+    let mut second = checked
+        .client_hello(&ManualClock::<MutexSynchronization>::new(now()))
+        .unwrap();
+    let retried = read_client_hello(&mut second.encoded).unwrap();
+    assert!(
+        !retried
+            .extensions()
+            .contains(&ClientHelloExtension::EarlyData)
+    );
+    assert!(retried.pre_shared_key().is_some());
+    assert_eq!(retried.key_share().unwrap(), original.key_share().unwrap());
+    assert!(
+        second
+            .sent
+            .check_server_hello(&hello(AES_128, true))
+            .is_ok()
+    );
 }
 
 #[test]

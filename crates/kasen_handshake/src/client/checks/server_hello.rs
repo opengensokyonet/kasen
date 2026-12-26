@@ -87,7 +87,7 @@ pub enum RetryRequestError {
         /// The group.
         group: NamedGroup,
     },
-    /// The request would not change the ClientHello (RFC 9846 §4.2.4).
+    /// No new share, no cookie and no early data to withdraw (RFC 9846 §4.2.4).
     #[snafu(display("HelloRetryRequest changes nothing"))]
     RetryWithoutChange,
 }
@@ -290,8 +290,10 @@ enum RetryChange<C: TlsCrypto> {
         group: Supported<C, NamedGroup>,
         cookie: Option<Cookie<Bytes>>,
     },
-    /// The cookie only.
+    /// A cookie without a new share.
     Cookie(Cookie<Bytes>),
+    /// Only the withdrawal of early data.
+    WithdrawEarlyData,
 }
 
 /// The chain after the second ClientHello: the Early Secret of the offered
@@ -508,8 +510,9 @@ impl<C: TlsCrypto + Clone> SentClientHello<C> {
     /// only offered extensions, select an offered suite, share a group the
     /// client shared, and select only the offered PSK with a suite of its
     /// hash. A HelloRetryRequest must pass the same checks of the fields it
-    /// shares with it, `cookie` being allowed unasked, and must ask for a
-    /// group listed and not yet shared or carry a cookie.
+    /// shares with it, `cookie` being allowed unasked. It must ask for a
+    /// group listed and not yet shared, carry a cookie or cause the client
+    /// to withdraw `early_data`.
     ///
     /// # Errors
     ///
@@ -575,6 +578,7 @@ fn check_retry<C: TlsCrypto + Clone>(
         // invariant: `cookie` was validated when `HelloRetryRequest` was decoded.
         Cookie::new(Bytes::copy_from_slice(cookie.cookie())).expect("a valid cookie")
     });
+    let early_offered = psk.as_ref().is_some_and(|psk| psk.early_data);
     let change = match retry.key_share() {
         Some(group) => {
             let group = kept
@@ -590,13 +594,13 @@ fn check_retry<C: TlsCrypto + Clone>(
         }
         None => match cookie {
             Some(cookie) => RetryChange::Cookie(cookie),
+            None if early_offered => RetryChange::WithdrawEarlyData,
             None => return Err(RetryRequestError::RetryWithoutChange),
         },
     };
     let transcript = Transcript::<Client, C>::new(&kept.backend, suite.hash())
         .add(first_hello)
         .retry(message.encoded());
-    let early_offered = psk.as_ref().is_some_and(|psk| psk.early_data);
     Ok(CheckedHelloRetryRequest {
         kept,
         ticket: psk.map(|psk| psk.offered),
@@ -617,7 +621,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
     pub fn requested_group(&self) -> Option<Supported<C, NamedGroup>> {
         match self.change {
             RetryChange::KeyShare { group, .. } => Some(group),
-            RetryChange::Cookie(_) => None,
+            RetryChange::Cookie(_) | RetryChange::WithdrawEarlyData => None,
         }
     }
 
@@ -626,13 +630,14 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
         match &self.change {
             RetryChange::KeyShare { cookie, .. } => cookie.is_some(),
             RetryChange::Cookie(_) => true,
+            RetryChange::WithdrawEarlyData => false,
         }
     }
 
-    /// Makes the second ClientHello: the requested key share in place of the
-    /// first ones, the cookie echoed, no `early_data` (RFC 9846 §4.3.10),
-    /// and the ticket only if its hash is that of the selected suite, with a
-    /// binder over the transcript that holds the request.
+    /// Makes the second ClientHello. It keeps the original shares unless a
+    /// new one was requested, echoes any cookie and omits `early_data`
+    /// (RFC 9846 §4.3.10). It keeps the ticket only if its hash matches the
+    /// selected suite, with a binder over the transcript including the request.
     ///
     /// # Errors
     ///
@@ -658,6 +663,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
                 cookie
             }
             RetryChange::Cookie(cookie) => Some(cookie),
+            RetryChange::WithdrawEarlyData => None,
         };
         // A PSK may leave the ClientHello only for its hash (RFC 9846 §4.2.2),
         // so a ticket that expired since the first one stays.
