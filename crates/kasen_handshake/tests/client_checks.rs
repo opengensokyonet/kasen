@@ -429,9 +429,10 @@ fn a_retry_can_withdraw_early_data_alone() {
 
 #[test]
 fn a_retry_can_withdraw_a_ticket_of_another_hash_alone() {
-    let first = sent(true, b"h3", false).sent;
+    let mut first = sent(true, b"h3", false);
+    let original = read_client_hello(&mut first.encoded).unwrap();
     let Ok(ServerReply::HelloRetryRequest(checked)) =
-        first.check_reply(&retry(AES_256, None, false))
+        first.sent.check_reply(&retry(AES_256, None, false))
     else {
         panic!("a HelloRetryRequest");
     };
@@ -440,7 +441,7 @@ fn a_retry_can_withdraw_a_ticket_of_another_hash_alone() {
         .unwrap();
     let retried = read_client_hello(&mut second.encoded).unwrap();
     assert!(retried.pre_shared_key().is_none());
-    assert!(retried.key_share().is_some());
+    assert_eq!(retried.key_share().unwrap(), original.key_share().unwrap());
     assert!(
         second
             .sent

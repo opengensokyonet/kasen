@@ -366,7 +366,7 @@ where
     where
         Self: 'v,
     {
-        view.get_pin_mut().get_mut().parameters.connection().closed
+        view.get_pin_mut().get_mut().parameters.connection.closed
     }
 
     fn poll_closing<'v>(view: View<'_, 'v, Self>, cx: &mut Context<'_>) -> Poll<Fault>
@@ -374,7 +374,7 @@ where
         Self: 'v,
     {
         let parameters = &mut view.get_pin_mut().get_mut().parameters;
-        parameters.connection().poll_closing(cx)
+        parameters.connection.poll_closing(cx)
     }
 
     fn fail<'v>(view: View<'_, 'v, Self>, error: &HandshakeError<F, Fault>)

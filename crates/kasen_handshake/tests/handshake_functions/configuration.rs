@@ -31,7 +31,7 @@ use kasen_handshake::{
             ClientHandshakeSettings, ServerIdentity,
         },
         identity::NoClientCertificate,
-        offering::{InvalidOfferError, Offer, Offering, PreferenceOffering, VerifierSupport},
+        offering::{InvalidOfferError, PreferenceOffering},
         ticket::ClientTicketStore as _,
     },
     crypto_stream::CryptoLevel,
@@ -54,10 +54,7 @@ use kasen_handshake::{
 use nitori_call::{LentCall, Receiver};
 use nitori_crypto::NamedGroup;
 use nitori_crypto_aws_lc::AwsLcBackend;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// The defaults of the lengths a server's Initial and Handshake windows
 /// hold, and a client's of every level.
@@ -355,27 +352,10 @@ fn a_client_gives_the_connection_back_until_its_configuration_is_right() {
     let _: Option<Result<!, _>> = run.client_end;
 }
 
-struct ClosingOffering<F> {
-    inner: F,
-    close: Arc<AtomicBool>,
-}
-
-impl<C, F: Offering<C>> Offering<C> for ClosingOffering<F> {
-    type Attempt = F::Attempt;
-
-    fn offer(
-        &self,
-        backend: &C,
-        target: &ServerTarget,
-        verifier: &VerifierSupport,
-    ) -> Result<(Offer<C>, Self::Attempt), InvalidOfferError> {
-        self.close.store(true, Ordering::Relaxed);
-        self.inner.offer(backend, target, verifier)
-    }
-}
-
+/// A connection that closes before it gives its scope gives an empty one,
+/// under which no ticket is taken.
 #[test]
-fn closing_during_the_offer_preserves_tickets_in_both_scopes() {
+fn closing_before_the_ticket_is_taken_keeps_the_tickets_of_both_scopes() {
     let endpoints = Endpoints::new();
     connect!(&endpoints, Wire::new(), "example.com", unchanged);
     let target = ServerTarget::from_host_name("example.com").unwrap();
@@ -388,21 +368,8 @@ fn closing_during_the_offer_preserves_tickets_in_both_scopes() {
 
     let mut wire = Wire::new();
     wire.client.parameters.take_scope = scope.clone();
-    let client = ClientHandshake::new(
-        AwsLcBackend,
-        ClosingOffering {
-            inner: endpoints.offering.clone(),
-            close: Arc::clone(&wire.client.parameters.close_requested),
-        },
-        Arc::clone(tickets),
-        verifier(&endpoints.clock),
-        NoClientCertificate,
-        Arc::clone(&endpoints.clock),
-        (),
-        target.clone(),
-        Some(ProtocolNameList::new(vec![h3()]).unwrap()),
-        ClientHandshakeSettings::default(),
-    );
+    wire.client.parameters.close_at_scope = true;
+    let client = client_handshake!(&endpoints, "example.com");
     let mut client = pin!(LentCall::<ClientSide, _>::new(Connect::new(client)));
     assert!(matches!(
         poll_client!(client, &mut wire),
