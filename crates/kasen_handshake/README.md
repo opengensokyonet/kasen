@@ -60,11 +60,18 @@ CRYPTO stream, are read and written by synchronous functions in the `codec`
 module of their type. The readers run on the bytes of a whole message, a
 [`bytes::Buf`] that splits with [`nitori_bytes::SplitTo`] such as `&[u8]` or
 `Bytes`, and their variable-length fields are pieces of those bytes, without
-copying; the writers write into a [`bytes::BufMut`] and write a message back
-byte for byte. `encoded_len` methods compute lengths without writing. A
-recognized extension in a message that may not carry it is rejected, and
-unknown extensions are kept. Each read failure answers the TLS alert it calls
-for through `alert`.
+copying. The writers encode the decoded fields into a [`bytes::BufMut`].
+`encoded_len` methods compute lengths without writing. A recognized extension
+in a message that may not carry it is rejected, and unknown extensions are
+kept. Each read failure answers the TLS alert it calls for through `alert`.
+
+For the original bytes, including the handshake header, use
+[`message::HandshakeMessage::encoded`]. Writing a decoded message reproduces
+those bytes only when decoding preserved every field unchanged. In a
+ClientHello, the reader skips unknown name types in the `server_name` (SNI)
+extension. The writer includes only the host name and omits the extension
+if there was none. In a NewSessionTicket, the reader caps `ticket_lifetime`
+at seven days and the writer uses that capped value.
 
 ## Key schedule
 

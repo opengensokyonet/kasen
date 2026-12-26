@@ -252,6 +252,8 @@ fn opaque_and_unknown_extensions_are_kept() {
 /// block is read.
 #[test]
 fn a_server_name_without_a_host_name_counts_as_absent() {
+    use crate::test_support::received_client_hello;
+
     let unknown = [0x01, 0x00, 0x01, b'x'];
     let host_name = [0x00, 0x00, 0x01, b'a'];
     for (names, found) in [
@@ -259,9 +261,21 @@ fn a_server_name_without_a_host_name_counts_as_absent() {
         (concat(&[&unknown, &host_name]), Some(&b"a"[..])),
     ] {
         let bytes = client_hello(&concat(&[&extension(0, &vector(2, &names)), &versions()]));
-        let hello = read(&bytes).unwrap();
-        assert_eq!(hello.server_name().map(|name| *name.host_name()), found);
+        let (message, hello) = received_client_hello(&bytes);
+        assert_eq!(
+            hello.server_name().map(|name| name.host_name().as_ref()),
+            found
+        );
         assert_eq!(hello.extensions().len(), 1 + usize::from(found.is_some()));
+
+        let mut output = Vec::new();
+        write_client_hello(&mut output, &hello);
+        let expected = match found {
+            None => versions(),
+            Some(_) => concat(&[&extension(0, &vector(2, &host_name)), &versions()]),
+        };
+        assert_eq!(message.encoded().as_ref(), bytes);
+        assert_eq!(output, client_hello(&expected));
     }
     // It is still an extension after pre_shared_key.
     let psk = concat(&[

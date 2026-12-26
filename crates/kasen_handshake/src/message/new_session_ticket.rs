@@ -475,11 +475,22 @@ mod tests {
     /// ticket for longer whatever it sends; building one still refuses it.
     #[test]
     fn a_lifetime_above_seven_days_reads_as_seven_days() {
+        use crate::message::{MessageLimits, codec::ReadHandshakeMessageHostExt as _};
+
         for seconds in [604_801, u32::MAX] {
             let bytes = ticket(seconds, &[1], &[]);
-            let read = read_new_session_ticket(&mut bytes.as_slice()).unwrap();
+            let message = bytes
+                .as_slice()
+                .sync_read_handshake_message_unpin(MessageLimits::default(), None)
+                .unwrap();
+            let read = read_new_session_ticket(&mut message.encoded().clone()).unwrap();
             assert_eq!(read.ticket_lifetime(), TicketLifetime::MAX);
             assert_eq!(TicketLifetime::new(seconds).unwrap_err().seconds(), seconds);
+
+            let mut output = Vec::new();
+            write_new_session_ticket(&mut output, &read);
+            assert_eq!(message.encoded().as_ref(), bytes);
+            assert_eq!(output, ticket(604_800, &[1], &[]));
         }
     }
 
