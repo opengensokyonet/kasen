@@ -35,7 +35,7 @@ use crate::{
         },
     },
     role::Server,
-    schedule::ResumptionSecret,
+    schedule::{ResumptionSecret, VerifiedClientFinished},
     server::{
         choice::ParameterChoice,
         handshake::{
@@ -48,7 +48,6 @@ use crate::{
         hello::{CheckedClientHello, FirstClientHello, read_first_client_hello},
         identity::CertificateSelection,
         layers::{AcceptedHello, HelloLayers},
-        peer::PeerAuthentication,
         resumption::{ResumptionDecision, VerifiedResumption},
         selection::{
             RetryRequest, Selection, SelectionOutcome, ServerEarlySecret, ServerHelloSecrets,
@@ -101,14 +100,14 @@ use time::UtcDateTime;
 /// to close: the function reported the failure, or the connection closed
 /// before the handshake completed.
 #[allow(clippy::type_complexity)]
-pub async fn handshake<A, W, B, N, K, L, S, P, Q, Z, G, O, U>(
+pub async fn handshake<A, W, B, N, K, L, S, P, Z, G, O, U>(
     mut io: A,
-    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U>,
+    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
 ) -> Result<
     (),
     RunServerHandshakeError<
         A,
-        ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U>,
+        ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
         SharedServerAlertError<L, S, P>,
         <W as ServerTransport<S::Target>>::Error,
     >,
@@ -125,7 +124,6 @@ where
     S::Error: CallsForAlert,
     S::Target: Clone + PartialEq,
     P: CertificateSelection<S::Target>,
-    Q: PeerAuthentication<S::Target, Request = !>,
     Z: Clock,
     G: KeyLog,
     O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
@@ -196,9 +194,9 @@ struct TicketIssuance<B: TlsCrypto, I, Z, O> {
 /// Runs the handshake until it is complete. `None` when the client can use no
 /// ticket.
 #[allow(clippy::type_complexity)]
-async fn complete<W, B, N, K, L, S, P, Q, Z, G, O, U>(
+async fn complete<W, B, N, K, L, S, P, Z, G, O, U>(
     io: &mut impl LentAccess<Family = W>,
-    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U>,
+    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
     first: Option<FirstClientHello>,
 ) -> Result<Option<TicketIssuance<B, K::Issuing, Z, O>>, Failed<L, S, P, W>>
 where
@@ -212,7 +210,6 @@ where
     S::Error: CallsForAlert,
     S::Target: Clone + PartialEq,
     P: CertificateSelection<S::Target>,
-    Q: PeerAuthentication<S::Target, Request = !>,
     Z: Clock,
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ServerTransport<S::Target>>::Error>,
@@ -224,7 +221,6 @@ where
         layers,
         targets,
         identity,
-        peer,
         clock,
         key_log,
         ticket_issue_failures,
@@ -391,9 +387,6 @@ where
 
     // Certificate and CertificateVerify, unless the PSK authenticates.
     if !resumed {
-        if let Some(never) = peer.request(&selected) {
-            match never {}
-        }
         let offered = hello
             .signature_algorithms()
             .map_err(|source| alert(source.into()))?;
@@ -415,7 +408,7 @@ where
         write_message(io, &encoded).await?;
         handshake = handshake.add(&encoded);
     }
-    drop((identity, peer, hello));
+    drop((identity, hello));
 
     // The server's Finished.
     let (main, finished, one_rtt_send) = handshake.server_finished();
@@ -433,7 +426,10 @@ where
     // The client's Finished.
     let hash = Some(suite.hash().algorithm());
     let received = read_message(io, limits, hash, ReceivedMessageType::Finished).await?;
-    let (resumption, completed) = main
+    let VerifiedClientFinished {
+        resumption,
+        completed,
+    } = main
         .client_finished(&received)
         .map_err(|source| alert(ServerAlertError::Finished { source }))?;
     let authenticated_at = resumed_authenticated_at.unwrap_or_else(|| clock.now());

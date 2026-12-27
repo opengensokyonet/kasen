@@ -22,15 +22,9 @@ use core::{
 };
 use kasen_handshake::{
     cipher_suite::CipherSuite,
-    client::{
-        ServerTarget, handshake::ClientHandshakeSettings, identity::NoClientCertificate,
-        offering::VerifierSupport,
-    },
+    client::{ServerTarget, handshake::ClientHandshakeSettings, offering::VerifierSupport},
     crypto_stream::CryptoLevel,
-    extension::{
-        alpn::ProtocolNameList,
-        pre_shared_key::{OfferedPsks, PskIndex},
-    },
+    extension::{alpn::ProtocolNameList, pre_shared_key::OfferedPsks},
     handshake::HandshakeError,
     message::{
         HandshakeType, MessageLimits, certificate::CertificateEntry, client_hello::ClientHello,
@@ -42,11 +36,10 @@ use kasen_handshake::{
         handshake::ServerHandshakeSettings,
         identity::CertifiedKey,
         layers::{AcceptedHello, HelloLayers, PassThroughLayers},
-        peer::NoCertificateRequest,
         targets::{SelectedTarget, TargetSelection},
         ticket::{
-            ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, Ticket, TicketPolicy,
-            TicketSlot, TicketState,
+            ClientHelloKey, Issuing, Opened, OpenedTicket, RemainingResumption, Resumable, Ticket,
+            TicketPolicy, TicketSlot, TicketState,
         },
     },
     verify::{CertificateVerifier, SubjectPublicKey},
@@ -214,7 +207,7 @@ impl<K: TicketPolicy<&'static str>> TicketPolicy<&'static str> for Held<K> {
     type Issuing = Held<K::Issuing>;
     type Opened = Held<K::Opened>;
     type Opening<'a, B: 'a>
-        = impl Future<Output = Option<(PskIndex, Held<K::Opened>)>> + 'a
+        = impl Future<Output = Option<OpenedTicket<Self::Opened>>> + 'a
     where
         Self: 'a;
 
@@ -235,12 +228,15 @@ impl<K: TicketPolicy<&'static str>> TicketPolicy<&'static str> for Held<K> {
 
 /// The ticket `opening` finds, behind `holding`. A function of its own, as the
 /// future of an opening may not ask more of the identities than the trait does.
-async fn held_opened<I, T>(
-    opening: impl Future<Output = Option<(I, T)>>,
+async fn held_opened<T>(
+    opening: impl Future<Output = Option<OpenedTicket<T>>>,
     holding: &Holding,
-) -> Option<(I, Held<T>)> {
-    let (index, opened) = opening.await?;
-    Some((index, holding.around(opened)))
+) -> Option<OpenedTicket<Held<T>>> {
+    let OpenedTicket { index, opened } = opening.await?;
+    Some(OpenedTicket {
+        index,
+        opened: holding.around(opened),
+    })
 }
 
 impl<O: Opened<&'static str>> Opened<&'static str> for Held<O> {
@@ -349,7 +345,6 @@ macro_rules! held_server {
             holding.around(PassThroughLayers),
             holding.around(sni_targets(endpoints)),
             identity,
-            NoCertificateRequest,
             Arc::clone(&endpoints.clock),
             (),
             ServerHandshakeSettings::default(),
@@ -366,7 +361,6 @@ macro_rules! held_client {
             endpoints.offering.clone(),
             Arc::clone(&endpoints.client_tickets),
             $holding.around(verifier(&endpoints.clock)),
-            NoClientCertificate,
             Arc::clone(&endpoints.clock),
             (),
             ServerTarget::from_host_name($host).unwrap(),

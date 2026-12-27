@@ -383,7 +383,7 @@ impl<E, O: TicketIssueFailureObserver<E> + ?Sized> TicketIssueFailureObserver<E>
 
 /// What a server's handshake is run with.
 #[derive(Clone, Copy, Debug)]
-pub struct ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U> {
+pub struct ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U> {
     /// The cryptographic backend, a [`TlsCrypto`].
     pub backend: B,
     /// Which cipher suite and group to use, a
@@ -398,9 +398,6 @@ pub struct ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U> {
     pub targets: S,
     /// The certificate and its key, a [`CertificateSelection`].
     pub identity: P,
-    /// Whether to ask for a client certificate, a
-    /// [`PeerAuthentication`](crate::server::peer::PeerAuthentication).
-    pub peer: Q,
     /// The time, a [`Clock`](crate::clock::Clock).
     pub clock: Z,
     /// Receives the secrets, a [`KeyLog`](crate::key_log::KeyLog); `()` for

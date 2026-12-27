@@ -4,8 +4,6 @@
 //! - [`offering`]: what the ClientHello offers: cipher suites, groups and
 //!   key shares, signature schemes.
 //! - [`ticket`]: the tickets a client keeps, per target.
-//! - [`identity`]: what the client presents when the server asks for its
-//!   certificate.
 //!
 //! [`handshake`](fn@handshake) runs the whole handshake with these
 //! capabilities and a certificate verifier from [`verify`](crate::verify);
@@ -22,7 +20,6 @@ use snafu::Snafu;
 
 pub mod checks;
 pub mod handshake;
-pub mod identity;
 pub mod offering;
 pub mod ticket;
 

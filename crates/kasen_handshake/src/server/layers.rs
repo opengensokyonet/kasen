@@ -27,7 +27,7 @@ use crate::{
             codec::{ReadClientHelloError, read_client_hello},
         },
     },
-    server::hello::FirstClientHello,
+    server::hello::{FirstClientHello, FirstClientHelloParts},
 };
 use bytes::Bytes;
 use core::future::{Future, Ready, ready};
@@ -64,7 +64,10 @@ impl<S> AcceptedHello<S> {
 
     /// Wraps a previously decoded [`FirstClientHello`] together with `state`.
     pub fn from_first(first: FirstClientHello, state: S) -> Self {
-        let (encoded, client_hello) = first.into_parts();
+        let FirstClientHelloParts {
+            encoded,
+            client_hello,
+        } = first.into_parts();
         Self {
             encoded,
             client_hello,

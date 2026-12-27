@@ -40,7 +40,6 @@ type TestServerHandshake = ServerHandshake<
     PassThroughLayers,
     SniTargets<&'static str>,
     CertifiedKey<nitori_crypto_aws_lc::Ed25519SigningKey>,
-    NoCertificateRequest,
     Arc<ManualClock<MutexSynchronization>>,
     (),
 >;
@@ -56,7 +55,6 @@ type TestClientHandshake = ClientHandshake<
         >,
     >,
     pki::Verifier,
-    NoClientCertificate,
     Arc<ManualClock<MutexSynchronization>>,
     (),
 >;
@@ -89,7 +87,6 @@ fn connect_with_settings(
         PassThroughLayers,
         sni_targets(endpoints),
         identity,
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         (),
         settings,
@@ -245,11 +242,11 @@ fn unlimited_max_resumption_lifetime_allows_continuous_resumption_past_seven_day
 fn the_server_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_window() {
     use core::future::{Ready, ready};
     use kasen_handshake::{
-        extension::pre_shared_key::{OfferedPsks, PskIndex},
+        extension::pre_shared_key::OfferedPsks,
         message::new_session_ticket::TicketNonce,
         schedule::ResumptionPsk,
         server::ticket::{
-            Issuing, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
+            Issuing, OpenedTicket, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
         },
     };
 
@@ -298,7 +295,7 @@ fn the_server_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_windo
             MutexSynchronization,
             RandomState,
         >;
-        type Opening<'a, B: 'a> = Ready<Option<(PskIndex, Self::Opened)>>;
+        type Opening<'a, B: 'a> = Ready<Option<OpenedTicket<Self::Opened>>>;
 
         fn issuing(&self, _session: &Resumable<&'static str>) -> Self::Issuing {
             LongIssuing(false)
@@ -332,7 +329,6 @@ fn the_server_clamps_custom_ticket_policy_lifetime_to_remaining_resumption_windo
         PassThroughLayers,
         sni_targets(&endpoints),
         identity,
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         (),
         settings,
@@ -439,11 +435,11 @@ fn clock_rollback_with_zero_resumption_window_or_zero_lifetime_does_not_fail_ope
 fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot() {
     use core::future::{Ready, ready};
     use kasen_handshake::{
-        extension::pre_shared_key::{OfferedPsks, PskIndex},
+        extension::pre_shared_key::OfferedPsks,
         message::new_session_ticket::TicketNonce,
         schedule::ResumptionPsk,
         server::ticket::{
-            Issuing, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
+            Issuing, OpenedTicket, RemainingResumption, Resumable, Ticket, TicketPolicy, TicketSlot,
         },
     };
 
@@ -497,7 +493,7 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
             MutexSynchronization,
             RandomState,
         >;
-        type Opening<'a, B: 'a> = Ready<Option<(PskIndex, Self::Opened)>>;
+        type Opening<'a, B: 'a> = Ready<Option<OpenedTicket<Self::Opened>>>;
 
         fn issuing(&self, _session: &Resumable<&'static str>) -> Self::Issuing {
             ZeroThenValidIssuing(0)
@@ -531,7 +527,6 @@ fn write_next_ticket_skips_zero_lifetime_slot_and_issues_subsequent_valid_slot()
         PassThroughLayers,
         sni_targets(&endpoints),
         identity,
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         (),
         settings,

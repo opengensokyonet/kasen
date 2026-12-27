@@ -18,7 +18,8 @@
 #![allow(clippy::should_implement_trait)]
 
 use super::{
-    FinishedError, HandshakeSecret, MainSecret, Mode, OneRttTrafficSecrets, verify_server_signature,
+    FinishedError, HandshakeSecret, MainSecret, Mode, OneRttTrafficSecrets, VerifiedServerFinished,
+    verify_server_signature,
 };
 use crate::{
     alert::AlertDescription,
@@ -99,17 +100,17 @@ impl<C: TlsCrypto + Clone> Authenticated<C> {
     pub fn server_finished(
         self,
         received: &HandshakeMessage,
-    ) -> Result<(MainSecret<Client, C>, OneRttTrafficSecrets), FinishedError> {
+    ) -> Result<VerifiedServerFinished<C>, FinishedError> {
         let mut handshake = self.handshake;
         handshake.chain.read_finished(&handshake.server, received)?;
         let (parts, send, receive) = handshake.main_secret();
-        Ok((
-            MainSecret {
+        Ok(VerifiedServerFinished {
+            main: MainSecret {
                 parts,
                 withheld: (),
             },
-            OneRttTrafficSecrets { send, receive },
-        ))
+            one_rtt: OneRttTrafficSecrets { send, receive },
+        })
     }
 }
 

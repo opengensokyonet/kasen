@@ -23,7 +23,7 @@ use crate::{
     server::{
         handshake::Negotiated,
         selection::{Selection, ServerEarlySecret},
-        ticket::{ClientHelloKey, Opened, TicketState},
+        ticket::{ClientHelloKey, Opened, OpenedTicket, TicketState},
     },
 };
 use core::{future::Future, time::Duration};
@@ -103,9 +103,8 @@ impl<C: TlsCrypto, T, S, O: Opened<T>> ResumptionDecision<C, T, S, O> {
 }
 
 impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
-    /// Checks `ticket`, what the ticket policy opened of the offered PSKs:
-    /// the index of the identity and the ticket. Its binder is checked over
-    /// the transcript of `selection`.
+    /// Checks the [`OpenedTicket`] returned by the ticket policy, including
+    /// the binder at its identity index over the transcript of `selection`.
     ///
     /// The server goes on with a certificate, [`ResumptionDecision::Declined`],
     /// without a ticket or for one of the [`DeclineReason`]s.
@@ -118,7 +117,7 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
     pub fn verify<K: Clock + ?Sized>(
         backend: &C,
         selection: Selection<C, T, S>,
-        ticket: Option<(PskIndex, O)>,
+        ticket: Option<OpenedTicket<O>>,
         scope: &ResumptionScope,
         max_resumption_lifetime: Option<Duration>,
         clock: &K,
@@ -128,7 +127,7 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
         O: Opened<T>,
     {
         let declined = |selection, reason| Ok(ResumptionDecision::Declined { selection, reason });
-        let Some((index, opened)) = ticket else {
+        let Some(OpenedTicket { index, opened }) = ticket else {
             return declined(selection, DeclineReason::NoTicket);
         };
         let hello = selection.hello();

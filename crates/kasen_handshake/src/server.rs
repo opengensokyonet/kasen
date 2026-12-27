@@ -11,7 +11,6 @@
 //!   application protocol.
 //! - [`identity`]: the certificate chain a server presents, and its
 //!   signature.
-//! - [`peer`]: whether to ask the client for a certificate.
 //! - [`ticket`]: which session tickets to issue, and which offered ones to
 //!   accept.
 //!
@@ -56,7 +55,6 @@ pub mod handshake;
 pub mod hello;
 pub mod identity;
 pub mod layers;
-pub mod peer;
 pub mod resumption;
 pub mod selection;
 pub mod targets;
@@ -114,15 +112,18 @@ pub use handshake::handshake;
 /// use kasen_handshake::{
 ///     clock::Clock,
 ///     crypto::TlsCrypto,
-///     extension::pre_shared_key::PskIndex,
 ///     resumption::ResumptionScope,
-///     server::{resumption::VerifiedResumption, selection::RetryRequest, ticket::Opened},
+///     server::{
+///         resumption::VerifiedResumption,
+///         selection::RetryRequest,
+///         ticket::{Opened, OpenedTicket},
+///     },
 /// };
 ///
 /// fn skip_the_retry<C: TlsCrypto + Clone, O: Opened<()>>(
 ///     backend: &C,
 ///     request: RetryRequest<C, ()>,
-///     ticket: (PskIndex, O),
+///     ticket: OpenedTicket<O>,
 ///     clock: &impl Clock,
 /// ) {
 ///     let _ = VerifiedResumption::verify(
@@ -161,15 +162,18 @@ pub use handshake::handshake;
 /// use kasen_handshake::{
 ///     clock::Clock,
 ///     crypto::TlsCrypto,
-///     extension::pre_shared_key::PskIndex,
 ///     resumption::ResumptionScope,
-///     server::{resumption::VerifiedResumption, selection::Selection, ticket::Opened},
+///     server::{
+///         resumption::VerifiedResumption,
+///         selection::Selection,
+///         ticket::{Opened, OpenedTicket},
+///     },
 /// };
 ///
 /// fn ignore_the_binder<C: TlsCrypto + Clone, O: Opened<()>>(
 ///     backend: &C,
 ///     selection: Selection<C, ()>,
-///     ticket: (PskIndex, O),
+///     ticket: OpenedTicket<O>,
 ///     clock: &impl Clock,
 /// ) {
 ///     let _ = VerifiedResumption::verify(
@@ -232,7 +236,6 @@ pub use handshake::handshake;
 /// use kasen_handshake::{
 ///     clock::Clock,
 ///     crypto::TlsCrypto,
-///     extension::pre_shared_key::PskIndex,
 ///     resumption::ResumptionScope,
 ///     server::{
 ///         choice::ParameterChoice,
@@ -242,7 +245,7 @@ pub use handshake::handshake;
 ///         resumption::{ResumptionDecision, VerifiedResumption},
 ///         selection::{Selection, SelectionOutcome},
 ///         targets::SelectedTarget,
-///         ticket::Opened,
+///         ticket::{Opened, OpenedTicket},
 ///     },
 /// };
 ///
@@ -253,7 +256,7 @@ pub use handshake::handshake;
 ///     selected: SelectedTarget<()>,
 ///     choice: &N,
 ///     retry: &[u8],
-///     ticket: Option<(PskIndex, O)>,
+///     ticket: Option<OpenedTicket<O>>,
 ///     negotiated: &Negotiated,
 ///     clock: &impl Clock,
 /// ) -> Option<()> {

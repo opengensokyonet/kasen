@@ -12,8 +12,8 @@ use kasen_handshake::{
     message::new_session_ticket::{TicketLifetime, TicketNonce},
     schedule::ResumptionPsk,
     server::ticket::{
-        ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, SealTicketError, Ticket,
-        TicketPolicy, TicketSlot, TicketState,
+        ClientHelloKey, Issuing, Opened, OpenedTicket, RemainingResumption, Resumable,
+        SealTicketError, Ticket, TicketPolicy, TicketSlot, TicketState,
     },
 };
 use nitori_crypto::{
@@ -293,7 +293,7 @@ impl Opened<&'static str> for RecordingOpened {
 impl TicketPolicy<&'static str> for RecordingAdmitPolicy {
     type Issuing = SingleIssuing;
     type Opened = RecordingOpened;
-    type Opening<'a, B: 'a> = Ready<Option<(PskIndex, RecordingOpened)>>;
+    type Opening<'a, B: 'a> = Ready<Option<OpenedTicket<Self::Opened>>>;
 
     fn issuing(&self, session: &Resumable<&'static str>) -> Self::Issuing {
         SingleIssuing {
@@ -317,15 +317,15 @@ impl TicketPolicy<&'static str> for RecordingAdmitPolicy {
             .position(|ident| ident.identity().as_ref() == entry.id.as_ref())
             .map(|index| {
                 let psk = ResumptionPsk::new(Secret::new(entry.secret.as_bytes()).unwrap());
-                (
-                    PskIndex::new(u16::try_from(index).unwrap()),
-                    RecordingOpened {
+                OpenedTicket {
+                    index: PskIndex::new(u16::try_from(index).unwrap()),
+                    opened: RecordingOpened {
                         evaluate_key: self.evaluate_key,
                         recorded_keys: Arc::clone(&self.recorded_keys),
                         psk,
                         state: entry.state.clone(),
                     },
-                )
+                }
             });
         ready(found)
     }
@@ -338,7 +338,6 @@ type PolicyServerHandshake<C> = ServerHandshake<
     PassThroughLayers,
     SniTargets<&'static str>,
     CertifiedKey<nitori_crypto_aws_lc::Ed25519SigningKey>,
-    NoCertificateRequest,
     Arc<ManualClock<MutexSynchronization>>,
     (),
 >;
@@ -369,7 +368,6 @@ fn run_with_policy<C: TlsCrypto + Clone + Send + 'static>(
         PassThroughLayers,
         sni_targets(endpoints),
         identity,
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         (),
         ServerHandshakeSettings::default(),
@@ -577,7 +575,6 @@ fn client_hello_key_covers_only_authenticated_prefix_excluding_binders() {
             PassThroughLayers,
             sni_targets(&endpoints),
             identity,
-            NoCertificateRequest,
             Arc::clone(&endpoints.clock),
             (),
             ServerHandshakeSettings::default(),

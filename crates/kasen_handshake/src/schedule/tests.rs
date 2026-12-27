@@ -21,7 +21,10 @@ use crate::{
         new_session_ticket::TicketNonce,
     },
     role::Server,
-    schedule::{Exporter, ExporterLabel, FinishedError, ResumptionPsk, TrafficSecret, Transcript},
+    schedule::{
+        Exporter, ExporterLabel, FinishedError, ResumptionPsk, TrafficSecret, Transcript,
+        VerifiedClientFinished,
+    },
 };
 use alloc::{format, vec, vec::Vec};
 use backend::TraceBackend;
@@ -178,7 +181,10 @@ fn s3_server() {
     assert_secret(&one_rtt.0, s3::SERVER_APPLICATION_TRAFFIC);
     assert_exporter(&master.exporter(), s3::EXPORTER_MASTER);
 
-    let (resumption, completed) = master
+    let VerifiedClientFinished {
+        resumption,
+        completed,
+    } = master
         .client_finished(&message(s3::CLIENT_FINISHED))
         .unwrap();
     assert_secret(&completed.one_rtt_receive.0, s3::CLIENT_APPLICATION_TRAFFIC);
@@ -265,7 +271,10 @@ fn s4_server() {
     assert_secret(&one_rtt.0, s4::SERVER_APPLICATION_TRAFFIC);
     // The client of §4 sends EndOfEarlyData, which QUIC does not; it is in
     // the transcript of the trace.
-    let (resumption, completed) = master
+    let VerifiedClientFinished {
+        resumption,
+        completed,
+    } = master
         .add(&hex(s4::END_OF_EARLY_DATA))
         .client_finished(&message(s4::CLIENT_FINISHED))
         .unwrap();
@@ -324,7 +333,10 @@ fn s5_server() {
         .server_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s5::SERVER_FINISHED));
     assert_secret(&one_rtt.0, s5::SERVER_APPLICATION_TRAFFIC);
-    let (resumption, completed) = master
+    let VerifiedClientFinished {
+        resumption,
+        completed,
+    } = master
         .client_finished(&message(s5::CLIENT_FINISHED))
         .unwrap();
     assert_secret(&completed.one_rtt_receive.0, s5::CLIENT_APPLICATION_TRAFFIC);

@@ -1,5 +1,5 @@
 use super::{
-    ClientHelloKey, Issuing, Opened, RemainingResumption, Resumable, SealTicketError,
+    ClientHelloKey, Issuing, Opened, OpenedTicket, RemainingResumption, Resumable, SealTicketError,
     TableFullPolicy, TicketPolicy, TicketSlot, ZeroRttOnceTicketTable,
 };
 use crate::{
@@ -118,7 +118,7 @@ fn an_offered_ticket_opens_with_its_psk_and_state() {
     let clock = clock();
     let table = table(&clock, true, 16);
     let ticket = issue(&table, 9);
-    let (index, opened) = now(table.open(&offered(&[b"unknown", &ticket]))).unwrap();
+    let OpenedTicket { index, opened } = now(table.open(&offered(&[b"unknown", &ticket]))).unwrap();
     assert_eq!(index, PskIndex::new(1));
     assert_eq!(opened.psk().secret().as_bytes(), &[9; 32]);
     let state = opened.state();
@@ -132,8 +132,8 @@ fn an_offered_ticket_opens_with_its_psk_and_state() {
 fn a_ticket_admits_early_data_once() {
     let table = table(&clock(), true, 16);
     let ticket = issue(&table, 1);
-    let (_, first) = now(table.open(&offered(&[&ticket]))).unwrap();
-    let (_, second) = now(table.open(&offered(&[&ticket]))).unwrap();
+    let first = now(table.open(&offered(&[&ticket]))).unwrap().opened;
+    let second = now(table.open(&offered(&[&ticket]))).unwrap().opened;
     assert!(now(first.admit_early_data(hello)));
     assert!(!now(second.admit_early_data(hello)));
     // Spent, the ticket no longer resumes.
@@ -152,7 +152,7 @@ fn resumption_alone_does_not_spend_a_ticket() {
 fn a_ticket_without_early_data_does_not_admit_it() {
     let table = table(&clock(), false, 16);
     let ticket = issue(&table, 1);
-    let (_, opened) = now(table.open(&offered(&[&ticket]))).unwrap();
+    let opened = now(table.open(&offered(&[&ticket]))).unwrap().opened;
     assert!(!now(opened.admit_early_data(hello)));
 }
 
@@ -192,7 +192,7 @@ fn table_opened_does_not_evaluate_hello_key_closure() {
     let clock = clock();
     let table = table(&clock, true, 16);
     let ticket = issue(&table, 1);
-    let (_, opened) = now(table.open(&offered(&[&ticket]))).unwrap();
+    let opened = now(table.open(&offered(&[&ticket]))).unwrap().opened;
     assert!(now(opened.admit_early_data(|| -> ClientHelloKey {
         panic!("TableOpened must not compute ClientHelloKey");
     })));
@@ -252,7 +252,9 @@ fn a_table_keeps_a_ticket_no_longer_than_what_remains() {
     assert_eq!(ticket.lifetime().seconds(), 10);
 
     clk.advance(Duration::from_secs(9)).unwrap();
-    let (_, opened) = now(table.open(&offered(&[ticket.ticket()]))).unwrap();
+    let opened = now(table.open(&offered(&[ticket.ticket()])))
+        .unwrap()
+        .opened;
     assert_eq!(opened.state().lifetime, ticket.lifetime());
     clk.advance(Duration::from_secs(1)).unwrap();
     assert!(now(table.open(&offered(&[ticket.ticket()]))).is_none());
@@ -443,7 +445,7 @@ fn entries_removed_by_admitting_or_opening_leave_no_index_behind() {
     let table = table(&clk, true, 2).with_full_policy(TableFullPolicy::EvictOldest);
     let spent = issue(&table, 1);
     let kept = issue(&table, 2);
-    let (_, opened) = now(table.open(&offered(&[&spent]))).unwrap();
+    let opened = now(table.open(&offered(&[&spent]))).unwrap().opened;
     assert!(now(opened.admit_early_data(hello)));
     assert_indexed(&table);
     // The spent entry made room.

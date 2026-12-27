@@ -17,7 +17,7 @@ use kasen_handshake::{
         resumption::{DeclineReason, ResumptionDecision, VerifiedResumption},
         selection::{Selection, SelectionOutcome},
         targets::SelectedTarget,
-        ticket::{ClientHelloKey, Opened, Resumable, TicketPolicy as _, TicketState},
+        ticket::{ClientHelloKey, Opened, OpenedTicket, Resumable, TicketPolicy as _, TicketState},
     },
 };
 use nitori_crypto::{Hash, RunningHash, Secret};
@@ -231,11 +231,16 @@ fn verifying_a_resumption_checks_the_offer_itself() {
         assert_eq!(hello.psk_dhe(), psk_dhe);
         assert_eq!(hello.offered_psks().is_some(), psk_dhe);
         let offered = hello.client_hello().pre_shared_key().unwrap();
-        let (_, opened) = ready(endpoints.server_tickets.open(offered)).unwrap();
+        let opened = ready(endpoints.server_tickets.open(offered))
+            .unwrap()
+            .opened;
         let result = VerifiedResumption::verify(
             &AwsLcBackend,
             select(&message),
-            Some((PskIndex::new(index), opened)),
+            Some(OpenedTicket {
+                index: PskIndex::new(index),
+                opened,
+            }),
             &ResumptionScope::empty(),
             None,
             endpoints.clock.as_ref(),
@@ -352,7 +357,10 @@ fn decide<'a>(
     VerifiedResumption::verify(
         &AwsLcBackend,
         selection,
-        ticket.map(|ticket| (PskIndex::new(0), ticket)),
+        ticket.map(|opened| OpenedTicket {
+            index: PskIndex::new(0),
+            opened,
+        }),
         scope,
         Some(Duration::from_secs(3600)),
         &Arc::clone(&Endpoints::new().clock),

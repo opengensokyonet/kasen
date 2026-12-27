@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     extension::pre_shared_key::PskIndex,
     role::Client,
-    schedule::{Authentication, AwaitingCertificateAuthentication, CertificateVerifyError},
+    schedule::{
+        Authentication, AwaitingCertificateAuthentication, CertificateVerifyError,
+        ClientFinishedToSend, VerifiedServerFinished,
+    },
 };
 use backend::Expected;
 use nitori_crypto::{KeyExchange, StartedExchange as _};
@@ -61,13 +64,19 @@ fn s3_client() {
         .add(&hex(s3::CERTIFICATE))
         .verify_certificate_verify(&message(s3::CERTIFICATE_VERIFY), PUBLIC_KEY)
         .unwrap();
-    let (master, keys) = authenticated
+    let VerifiedServerFinished {
+        main: master,
+        one_rtt: keys,
+    } = authenticated
         .server_finished(&message(s3::SERVER_FINISHED))
         .unwrap();
     assert_secret(&keys.send, s3::CLIENT_APPLICATION_TRAFFIC);
     assert_secret(&keys.receive, s3::SERVER_APPLICATION_TRAFFIC);
     assert_exporter(&master.exporter(), s3::EXPORTER_MASTER);
-    let (resumption, finished) = master.client_finished();
+    let ClientFinishedToSend {
+        resumption,
+        finished,
+    } = master.client_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s3::CLIENT_FINISHED));
     let psk = resumption.ticket_psk(&nonce());
     assert_eq!(psk.secret().as_bytes(), hex(s3::TICKET_PSK));
@@ -152,12 +161,18 @@ fn s4_client() {
     else {
         panic!()
     };
-    let (master, keys) = authenticated
+    let VerifiedServerFinished {
+        main: master,
+        one_rtt: keys,
+    } = authenticated
         .server_finished(&message(s4::SERVER_FINISHED))
         .unwrap();
     assert_secret(&keys.send, s4::CLIENT_APPLICATION_TRAFFIC);
     assert_secret(&keys.receive, s4::SERVER_APPLICATION_TRAFFIC);
-    let (resumption, finished) = master.add(&hex(s4::END_OF_EARLY_DATA)).client_finished();
+    let ClientFinishedToSend {
+        resumption,
+        finished,
+    } = master.add(&hex(s4::END_OF_EARLY_DATA)).client_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s4::CLIENT_FINISHED));
     let psk = resumption.ticket_psk(&nonce());
     assert_eq!(psk.secret().as_bytes(), ticket_psk(s4::RESUMPTION_MASTER));
@@ -237,7 +252,10 @@ fn s5_client() {
     else {
         panic!()
     };
-    let (master, keys) = certificate
+    let VerifiedServerFinished {
+        main: master,
+        one_rtt: keys,
+    } = certificate
         .add(&hex(s5::CERTIFICATE))
         .verify_certificate_verify(&message(s5::CERTIFICATE_VERIFY), PUBLIC_KEY)
         .unwrap()
@@ -246,6 +264,6 @@ fn s5_client() {
     assert_secret(&keys.send, s5::CLIENT_APPLICATION_TRAFFIC);
     assert_secret(&keys.receive, s5::SERVER_APPLICATION_TRAFFIC);
     assert_exporter(&master.exporter(), s5::EXPORTER_MASTER);
-    let (_, finished) = master.client_finished();
+    let finished = master.client_finished().finished;
     assert_eq!(finished.encoded().as_ref(), hex(s5::CLIENT_FINISHED));
 }

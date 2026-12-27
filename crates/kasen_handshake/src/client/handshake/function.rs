@@ -20,8 +20,7 @@ use crate::{
             EncryptedExtensionsRead, RunClientHandshakeError, ServerFinishedRead, ServerIdentity,
             SharedClientAlertError, check_configuration,
         },
-        identity::ClientCertificateSelection,
-        offering::{Offer, OfferAttempt, Offering},
+        offering::{OfferAttempt, Offering, PreparedOffer},
         ticket::ClientTicketStore,
     },
     clock::Clock,
@@ -40,7 +39,7 @@ use crate::{
     },
     resumption::ResumptionScope,
     role::Client,
-    schedule::ResumptionSecret,
+    schedule::{ClientFinishedToSend, ResumptionSecret, VerifiedServerFinished},
     verify::CertificateVerifier,
 };
 use alloc::vec::Vec;
@@ -59,6 +58,10 @@ use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 /// and the 1-RTT keys once its own Finished is written, and moves to a level
 /// only after that. When the server rejects 0-RTT, the connection learns of it
 /// at once.
+///
+/// If the server sends a valid CertificateRequest during the handshake,
+/// the client sends an empty Certificate followed by Finished, without
+/// CertificateVerify (RFC 9846 §4.5.1).
 ///
 /// `Ok(())` means that the handshake completed, and that the connection has
 /// closed since.
@@ -82,14 +85,14 @@ use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 /// message after the handshake, or the connection closed before the handshake
 /// completed.
 #[allow(clippy::type_complexity)]
-pub async fn handshake<A, W, B, F, K, V, P, Z, G, U>(
+pub async fn handshake<A, W, B, F, K, V, Z, G, U>(
     mut io: A,
-    config: ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
+    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
 ) -> Result<
     (),
     RunClientHandshakeError<
         A,
-        ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
+        ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
         SharedClientAlertError<V>,
         <W as ClientTransport>::Error,
     >,
@@ -102,7 +105,6 @@ where
     K: ClientTicketStore,
     V: CertificateVerifier,
     V::Error: CallsForAlert,
-    P: ClientCertificateSelection<Presented = !>,
     Z: Clock,
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
@@ -115,7 +117,7 @@ where
             source: transport(source),
         });
     }
-    let (offer, attempt) = match checked {
+    let prepared = match checked {
         Ok(checked) => checked,
         Err(source) => {
             return Err(RunHandshakeError::Configuration {
@@ -124,7 +126,7 @@ where
         }
     };
 
-    let (completed, error) = match complete(&mut io, config, offer, attempt).await {
+    let (completed, error) = match complete(&mut io, config, prepared).await {
         Ok(reception) => {
             let Err(error) = keep_tickets(&mut io, reception).await;
             (true, error)
@@ -152,11 +154,10 @@ struct TicketReception<B: TlsCrypto, K, Z> {
 
 /// Runs the handshake until it is complete.
 #[allow(clippy::type_complexity)]
-async fn complete<W, B, F, K, V, P, Z, G, U>(
+async fn complete<W, B, F, K, V, Z, G, U>(
     io: &mut impl LentAccess<Family = W>,
-    config: ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
-    offer: Offer<B>,
-    attempt: F::Attempt,
+    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
+    PreparedOffer { offer, attempt }: PreparedOffer<B, F::Attempt>,
 ) -> Result<TicketReception<B, K, Z>, Failed<V::Error, W>>
 where
     W: ClientConnection<B, SharedClientAlertError<V>>,
@@ -165,7 +166,6 @@ where
     K: ClientTicketStore,
     V: CertificateVerifier,
     V::Error: CallsForAlert,
-    P: ClientCertificateSelection<Presented = !>,
     Z: Clock,
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
@@ -175,7 +175,6 @@ where
         offering,
         tickets,
         verifier,
-        identity: certificates,
         clock,
         key_log,
         protocol_configuration,
@@ -314,9 +313,6 @@ where
                     let requested = awaiting
                         .certificate_request(&message)
                         .map_err(|source| alert(source.into()))?;
-                    if let Some(never) = certificates.select(&target, requested.request()) {
-                        match never {}
-                    }
                     let message =
                         read_message(io, limits, Some(hash), &[ReceivedMessageType::Certificate])
                             .await?;
@@ -360,7 +356,10 @@ where
 
     // The server's Finished.
     let message = read_message(io, limits, Some(hash), &[ReceivedMessageType::Finished]).await?;
-    let (mut main, secrets) = authenticated
+    let VerifiedServerFinished {
+        mut main,
+        one_rtt: secrets,
+    } = authenticated
         .server_finished(&message)
         .map_err(|source| alert(ClientAlertError::Finished { source }))?;
     if let Some((attempt, group)) = retried {
@@ -397,7 +396,10 @@ where
         write_message(io, &encoded).await?;
         main = main.add(&encoded);
     }
-    let (resumption, client_finished) = main.client_finished();
+    let ClientFinishedToSend {
+        resumption,
+        finished: client_finished,
+    } = main.client_finished();
     write_message(io, client_finished.encoded()).await?;
     let extensions = EncryptedExtensionsRead {
         application_protocol,
@@ -425,6 +427,18 @@ fn encode_empty_certificate() -> Vec<u8> {
     let mut encoded = Vec::with_capacity(certificate.encoded_len());
     write_certificate(&mut encoded, &certificate);
     encoded
+}
+
+#[test]
+fn empty_certificate_has_no_request_context_or_entries() {
+    assert_eq!(
+        encode_empty_certificate(),
+        [
+            11, 0, 0, 4, // Certificate header
+            0, // certificate_request_context
+            0, 0, 0, // certificate_list
+        ]
+    );
 }
 
 /// Keeps the tickets the server sends; it ends only when it fails.

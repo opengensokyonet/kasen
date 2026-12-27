@@ -188,9 +188,10 @@ fn a_hello_retry_request_moves_the_key_share() {
     // The offering remembers the group the server asked for.
     let target = ServerTarget::from_host_name("example.com").unwrap();
     let support = verifier(&endpoints.clock).support();
-    let (offer, _) =
+    let offer =
         Offering::<AwsLcBackend>::offer(&endpoints.offering, &AwsLcBackend, &target, &support)
-            .unwrap();
+            .unwrap()
+            .offer;
     let shared: Vec<_> = offer
         .key_share_groups()
         .iter()

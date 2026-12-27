@@ -162,7 +162,6 @@ fn early_data_accepted_after_a_retry_fails_with_unsupported_extension() {
         PassThroughLayers,
         sni_targets(&endpoints),
         identity,
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         Arc::clone(&secret),
         ServerHandshakeSettings::default(),

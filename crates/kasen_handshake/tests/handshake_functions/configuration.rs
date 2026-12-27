@@ -30,7 +30,6 @@ use kasen_handshake::{
             ClientHandshakeConfiguration, ClientHandshakeConfigurationError,
             ClientHandshakeSettings, ServerIdentity,
         },
-        identity::NoClientCertificate,
         offering::{InvalidOfferError, PreferenceOffering},
         ticket::ClientTicketStore as _,
     },
@@ -48,7 +47,6 @@ use kasen_handshake::{
         hello::ReadFirstClientHello,
         identity::CertifiedKey,
         layers::PassThroughLayers,
-        peer::NoCertificateRequest,
     },
 };
 use nitori_call::{LentCall, Receiver};
@@ -174,7 +172,7 @@ fn a_server_goes_on_with_a_corrected_configuration() {
         server_handshake!(&endpoints).0,
         ServerStart::default(),
         |_: &mut ConnectionState,
-         config: &mut ServerHandshakeConfiguration<_, _, _, _, _, _, _, _, _, _, _>,
+         config: &mut ServerHandshakeConfiguration<_, _, _, _, _, _, _, _, _, _>,
          _| {
             config.settings.limits.client_hello = MessageLimit::new(4096).unwrap();
         },
@@ -306,7 +304,7 @@ fn a_client_gives_the_connection_back_until_its_configuration_is_right() {
     let client = ClientRun::new(
         config,
         move |connection: &mut ConnectionState,
-              config: &mut ClientHandshakeConfiguration<_, _, _, _, _, _, _, _>,
+              config: &mut ClientHandshakeConfiguration<_, _, _, _, _, _, _>,
               mistake| {
             seen.lock().unwrap().push(mistake);
             assert!(connection.log.is_empty());
@@ -434,7 +432,6 @@ macro_rules! with_protocol_configuration {
             layers: config.layers,
             targets: config.targets,
             identity: config.identity,
-            peer: config.peer,
             clock: config.clock,
             key_log: config.key_log,
             ticket_issue_failures: (),
@@ -449,7 +446,6 @@ macro_rules! with_protocol_configuration {
             offering: config.offering,
             tickets: config.tickets,
             verifier: config.verifier,
-            identity: config.identity,
             clock: config.clock,
             key_log: config.key_log,
             protocol_configuration: $hook,

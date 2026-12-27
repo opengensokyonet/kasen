@@ -6,7 +6,7 @@ use crate::{
     crypto::TlsCrypto,
     extension::pre_shared_key::PskIndex,
     message::message_hash::{MessageHash, codec::write_message_hash},
-    role::{Client, HandshakeRole, Server},
+    role::{Client, DirectionalValues, HandshakeRole, Server},
 };
 use core::marker::PhantomData;
 use nitori_crypto::{
@@ -118,7 +118,8 @@ fn handshake<R: HandshakeRole, C: TlsCrypto>(
     let hash = chain.current();
     let client = chain.derive_secret(&handshake, b"c hs traffic", &hash);
     let server = chain.derive_secret(&handshake, b"s hs traffic", &hash);
-    let (send, receive) = R::send_receive(chain.traffic(&client), chain.traffic(&server));
+    let DirectionalValues { send, receive } =
+        R::send_receive(chain.traffic(&client), chain.traffic(&server));
     (
         HandshakeSecret {
             chain,

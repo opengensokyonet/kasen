@@ -30,7 +30,6 @@ use kasen_handshake::{
             ClientConnection, ClientHandshakeConfiguration, ClientHandshakeSettings,
             ClientTransport, SharedClientAlertError, handshake as client_handshake,
         },
-        identity::NoClientCertificate,
         offering::{Offering, PreferenceOffering},
         ticket::{ClientTicketStore, TakeOnceTicketMap},
     },
@@ -48,7 +47,6 @@ use kasen_handshake::{
         },
         identity::CertifiedKey,
         layers::PassThroughLayers,
-        peer::NoCertificateRequest,
         targets::SniTargets,
         ticket::ZeroRttOnceTicketTable,
     },
@@ -76,7 +74,6 @@ pub type ServerConfig = ServerHandshakeConfiguration<
     PassThroughLayers,
     SniTargets<&'static str>,
     CertifiedKey<nitori_crypto_aws_lc::Ed25519SigningKey>,
-    NoCertificateRequest,
     Clock,
     (),
     (),
@@ -87,16 +84,7 @@ pub type ServerConfig = ServerHandshakeConfiguration<
 #[allow(clippy::type_complexity)]
 pub async fn run_client_call<W, V, K>(
     io: &mut impl nitori_call::LentAccess<Family = W>,
-    config: ClientHandshakeConfiguration<
-        AwsLcBackend,
-        ClientOffering,
-        K,
-        V,
-        NoClientCertificate,
-        Clock,
-        (),
-        (),
-    >,
+    config: ClientHandshakeConfiguration<AwsLcBackend, ClientOffering, K, V, Clock, (), ()>,
 ) -> Result<(), FailureKind>
 where
     W: ClientConnection<AwsLcBackend, SharedClientAlertError<V>, WindowError = HostFault>
@@ -203,9 +191,10 @@ impl ContextState {
     pub fn client_offered_key_share_groups(&self) -> Vec<NamedGroup> {
         let target = ServerTarget::from_host_name("example.com").unwrap();
         let support = verifier(&self.clock).support();
-        let (offer, _) =
+        let offer =
             Offering::<AwsLcBackend>::offer(&self.offering, &AwsLcBackend, &target, &support)
-                .unwrap();
+                .unwrap()
+                .offer;
         offer
             .key_share_groups()
             .iter()
@@ -231,7 +220,6 @@ impl ContextState {
             layers: PassThroughLayers,
             targets,
             identity,
-            peer: NoCertificateRequest,
             clock: Arc::clone(&self.clock),
             key_log: (),
             ticket_issue_failures: (),
@@ -244,22 +232,12 @@ impl ContextState {
         &self,
         tickets: K,
         verifier: V,
-    ) -> ClientHandshakeConfiguration<
-        AwsLcBackend,
-        ClientOffering,
-        K,
-        V,
-        NoClientCertificate,
-        Clock,
-        (),
-        (),
-    > {
+    ) -> ClientHandshakeConfiguration<AwsLcBackend, ClientOffering, K, V, Clock, (), ()> {
         ClientHandshakeConfiguration {
             backend: AwsLcBackend,
             offering: self.offering.clone(),
             tickets,
             verifier,
-            identity: NoClientCertificate,
             clock: Arc::clone(&self.clock),
             key_log: (),
             protocol_configuration: (),

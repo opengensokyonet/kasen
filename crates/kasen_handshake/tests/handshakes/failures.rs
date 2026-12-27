@@ -518,3 +518,57 @@ fn server_messages_out_of_order_fail_with_unexpected_message() {
         assert_eq!(alert_of(end), AlertDescription::UNEXPECTED_MESSAGE);
     }
 }
+
+/// Follow EncryptedExtensions with valid requests and check that the client
+/// rejects the last one at its header.
+fn reject_last_certificate_request(endpoints: &Endpoints, count: usize) -> Wire {
+    const REQUEST: [u8; 15] = [
+        13, 0, 0, 11, // CertificateRequest
+        0,  // empty certificate_request_context
+        0, 8, 0, 13, 0, 4, 0, 2, 0x08, 0x07, // signature_algorithms: Ed25519
+    ];
+    let change = |from, level, bytes: &mut Vec<u8>| {
+        if from == Sender::Server && level == CryptoLevel::Handshake {
+            let (_, extensions) = messages(bytes)
+                .into_iter()
+                .find(|(ty, _)| *ty == HandshakeType::ENCRYPTED_EXTENSIONS)
+                .expect("the server's EncryptedExtensions");
+            bytes.truncate(extensions.end);
+            for _ in 0..count {
+                bytes.extend_from_slice(&REQUEST);
+            }
+        }
+    };
+    let connection = connect!(endpoints, Wire::new(), "example.com", change);
+    let end = connection.client_end;
+    assert!(matches!(
+        end.as_ref().and_then(|end| end.as_ref().err()?.failure()),
+        Some(ClientAlertError::Message {
+            source: ReadHandshakeMessageError::Unexpected { source }
+        }) if source.message_type() == HandshakeType::CERTIFICATE_REQUEST
+    ));
+    assert_eq!(alert_of(end), AlertDescription::UNEXPECTED_MESSAGE);
+    let wire = connection.wire;
+    assert_eq!(wire.seen(Sender::Client, HandshakeType::CERTIFICATE), 0);
+    // Rejecting the first of two requests would leave the second one here too.
+    let unread = &wire.client.input.levels[index(CryptoLevel::Handshake)];
+    assert_eq!(*unread, &REQUEST[4..]);
+    wire
+}
+
+#[test]
+fn a_resumed_handshake_rejects_a_certificate_request() {
+    let endpoints = Endpoints::new();
+    let first = connect!(&endpoints, Wire::new(), "example.com", unchanged);
+    assert!(!agreed(&first.server_events, &first.client_events).resumed);
+    let wire = reject_last_certificate_request(&endpoints, 1);
+    // The wire records what the server sent before the change.
+    assert_eq!(wire.seen(Sender::Server, HandshakeType::CERTIFICATE), 0);
+    assert_eq!(wire.seen(Sender::Server, HandshakeType::FINISHED), 1);
+}
+
+#[test]
+fn a_certificate_handshake_rejects_a_second_certificate_request() {
+    let wire = reject_last_certificate_request(&Endpoints::new(), 2);
+    assert_eq!(wire.seen(Sender::Server, HandshakeType::CERTIFICATE), 1);
+}

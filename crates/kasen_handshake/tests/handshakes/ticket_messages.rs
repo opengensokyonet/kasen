@@ -11,11 +11,12 @@ use core::{
 };
 use kasen_handshake::{
     clock::Clock as _,
-    extension::pre_shared_key::{OfferedPsks, PskIndex},
+    extension::pre_shared_key::OfferedPsks,
     message::new_session_ticket::{NewSessionTicket, TicketNonce, codec::read_new_session_ticket},
     schedule::ResumptionPsk,
     server::ticket::{
-        Issuing, RemainingResumption, Resumable, TableOpened, Ticket, TicketPolicy, TicketSlot,
+        Issuing, OpenedTicket, RemainingResumption, Resumable, TableOpened, Ticket, TicketPolicy,
+        TicketSlot,
     },
 };
 
@@ -39,7 +40,6 @@ macro_rules! tickets_of {
             PassThroughLayers,
             sni_targets(endpoints),
             CertifiedKey::new(vec![Bytes::from(pki::leaf())], pki::key(2)).unwrap(),
-            NoCertificateRequest,
             Arc::clone(&endpoints.clock),
             (),
             $settings,
@@ -179,7 +179,7 @@ impl Issuing for SlowIssuing {
 impl TicketPolicy<&'static str> for SlowPolicy {
     type Issuing = SlowIssuing;
     type Opened = TableOpened<&'static str, MutexSynchronization, RandomState>;
-    type Opening<'a, B: 'a> = Ready<Option<(PskIndex, Self::Opened)>>;
+    type Opening<'a, B: 'a> = Ready<Option<OpenedTicket<Self::Opened>>>;
 
     fn issuing(&self, _: &Resumable<&'static str>) -> Self::Issuing {
         SlowIssuing {

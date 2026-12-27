@@ -88,9 +88,8 @@ fn resumption_secret(backend: &AwsLcBackend) -> ResumptionSecret<Client, AwsLcBa
         unreachable!("resumed with PSK");
     };
     let (_, server_finished, _) = server_hs.server_finished();
-    let (client_main, _) = client_auth.server_finished(&server_finished).unwrap();
-    let (resumption, _) = client_main.client_finished();
-    resumption
+    let client_main = client_auth.server_finished(&server_finished).unwrap().main;
+    client_main.client_finished().resumption
 }
 
 #[test]

@@ -38,6 +38,15 @@ pub struct FirstClientHello {
     client_hello: ClientHello<Bytes>,
 }
 
+/// The owned parts of a [`FirstClientHello`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FirstClientHelloParts {
+    /// The message as received, including the handshake header.
+    pub encoded: HandshakeMessage,
+    /// The ClientHello decoded from that message.
+    pub client_hello: ClientHello<Bytes>,
+}
+
 impl FirstClientHello {
     /// The message as it arrived, which goes into the transcript.
     pub const fn encoded(&self) -> &HandshakeMessage {
@@ -50,8 +59,11 @@ impl FirstClientHello {
     }
 
     /// The message and the ClientHello decoded from it.
-    pub fn into_parts(self) -> (HandshakeMessage, ClientHello<Bytes>) {
-        (self.encoded, self.client_hello)
+    pub fn into_parts(self) -> FirstClientHelloParts {
+        FirstClientHelloParts {
+            encoded: self.encoded,
+            client_hello: self.client_hello,
+        }
     }
 }
 

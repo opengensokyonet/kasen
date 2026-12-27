@@ -22,7 +22,7 @@ use crate::{
             client_hello::EarlyDataOffered, encrypted_extensions::EarlyDataOutcome,
             server_hello::ServerHelloRead,
         },
-        offering::{InvalidOfferError, Offer, Offering},
+        offering::{InvalidOfferError, Offering, PreparedOffer},
     },
     crypto::TlsCrypto,
     crypto_stream::{CryptoInput, CryptoLevel, CryptoOutput},
@@ -293,7 +293,7 @@ pub struct ServerFinishedRead<C: TlsCrypto> {
 
 /// What a client's handshake is run with.
 #[derive(Clone, Debug)]
-pub struct ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U> {
+pub struct ClientHandshakeConfiguration<B, F, K, V, Z, G, U> {
     /// The cryptographic backend, a [`TlsCrypto`].
     pub backend: B,
     /// What the ClientHello offers, an [`Offering`].
@@ -303,9 +303,6 @@ pub struct ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U> {
     pub tickets: K,
     /// Verifies the server's certificate, a [`CertificateVerifier`].
     pub verifier: V,
-    /// What to present when the server asks for a certificate, a
-    /// [`ClientCertificateSelection`](crate::client::identity::ClientCertificateSelection).
-    pub identity: P,
     /// The time, a [`Clock`](crate::clock::Clock).
     pub clock: Z,
     /// Receives the secrets, a [`KeyLog`](crate::key_log::KeyLog); `()` for
@@ -361,19 +358,19 @@ pub enum ClientHandshakeConfigurationError<W> {
 /// `config`: the receive windows of every level, and what the ClientHello
 /// offers.
 ///
-/// It returns the offer it checked, with the attempt it begins: the handshake
-/// goes on with them rather than ask the [`Offering`] again. The check reads
-/// nothing, takes no ticket and changes nothing, so it can be repeated. It
-/// does not say whether the connection is open.
+/// The handshake uses the returned [`PreparedOffer`] without asking the
+/// [`Offering`] again. The check reads nothing, takes no ticket and changes
+/// nothing, so it can be repeated. It does not say whether the connection
+/// is open.
 ///
 /// # Errors
 ///
 /// [`ClientHandshakeConfigurationError`].
 #[allow(clippy::type_complexity)]
-pub fn check_configuration<W, B, F, K, V, P, Z, G, U>(
+pub fn check_configuration<W, B, F, K, V, Z, G, U>(
     io: &mut impl LentAccess<Family = W>,
-    config: &ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
-) -> Result<(Offer<B>, F::Attempt), ClientHandshakeConfigurationError<W::WindowError>>
+    config: &ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
+) -> Result<PreparedOffer<B, F::Attempt>, ClientHandshakeConfigurationError<W::WindowError>>
 where
     W: CryptoReceiveWindow,
     F: Offering<B>,

@@ -20,7 +20,6 @@ type TestServerHandshake = ServerHandshake<
     PassThroughLayers,
     SniTargets<&'static str>,
     CertifiedKey<nitori_crypto_aws_lc::Ed25519SigningKey>,
-    NoCertificateRequest,
     Arc<ManualClock<MutexSynchronization>>,
     (),
 >;
@@ -36,7 +35,6 @@ type TestClientHandshake = ClientHandshake<
         >,
     >,
     pki::Verifier,
-    NoClientCertificate,
     Arc<ManualClock<MutexSynchronization>>,
     (),
 >;
@@ -271,7 +269,6 @@ fn multi_ticket_random_failure_reports_failed_then_advances_to_issue_next_slot()
         PassThroughLayers,
         sni_targets(&endpoints),
         CertifiedKey::new(vec![Bytes::from(pki::leaf())], pki::key(2)).unwrap(),
-        NoCertificateRequest,
         Arc::clone(&endpoints.clock),
         (),
         ServerHandshakeSettings::default(),

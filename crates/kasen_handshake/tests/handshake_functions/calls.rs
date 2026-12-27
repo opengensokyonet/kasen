@@ -24,7 +24,6 @@ use kasen_handshake::{
             ClientHandshakeConfigurationError, ClientHandshakeSettings, ClientTransport,
             EncryptedExtensionsRead, ServerFinishedRead, SharedClientAlertError,
         },
-        identity::ClientCertificateSelection,
         offering::Offering,
         ticket::ClientTicketStore,
     },
@@ -47,7 +46,6 @@ use kasen_handshake::{
         hello::FirstClientHello,
         identity::CertificateSelection,
         layers::HelloLayers,
-        peer::PeerAuthentication,
         targets::TargetSelection,
         ticket::{Issuing, SealTicketError, TicketPolicy, TicketSlot},
     },
@@ -386,11 +384,11 @@ where
 }
 
 /// The configuration of the server's function, built from its parts.
-pub struct ServerHandshake<B, N, K, L, S, P, Q, Z, G>(
-    pub ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, (), ()>,
+pub struct ServerHandshake<B, N, K, L, S, P, Z, G>(
+    pub ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, (), ()>,
 );
 
-impl<B, N, K, L, S, P, Q, Z, G> ServerHandshake<B, N, K, L, S, P, Q, Z, G> {
+impl<B, N, K, L, S, P, Z, G> ServerHandshake<B, N, K, L, S, P, Z, G> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: B,
@@ -399,7 +397,6 @@ impl<B, N, K, L, S, P, Q, Z, G> ServerHandshake<B, N, K, L, S, P, Q, Z, G> {
         layers: L,
         targets: S,
         identity: P,
-        peer: Q,
         clock: Z,
         key_log: G,
         settings: ServerHandshakeSettings,
@@ -411,7 +408,6 @@ impl<B, N, K, L, S, P, Q, Z, G> ServerHandshake<B, N, K, L, S, P, Q, Z, G> {
             layers,
             targets,
             identity,
-            peer,
             clock,
             key_log,
             ticket_issue_failures: (),
@@ -422,18 +418,17 @@ impl<B, N, K, L, S, P, Q, Z, G> ServerHandshake<B, N, K, L, S, P, Q, Z, G> {
 }
 
 /// The configuration of the client's function, built from its parts.
-pub struct ClientHandshake<B, F, K, V, P, Z, G>(
-    pub ClientHandshakeConfiguration<B, F, K, V, P, Z, G, ()>,
+pub struct ClientHandshake<B, F, K, V, Z, G>(
+    pub ClientHandshakeConfiguration<B, F, K, V, Z, G, ()>,
 );
 
-impl<B, F, K, V, P, Z, G> ClientHandshake<B, F, K, V, P, Z, G> {
+impl<B, F, K, V, Z, G> ClientHandshake<B, F, K, V, Z, G> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: B,
         offering: F,
         tickets: K,
         verifier: V,
-        identity: P,
         clock: Z,
         key_log: G,
         target: ServerTarget,
@@ -445,7 +440,6 @@ impl<B, F, K, V, P, Z, G> ClientHandshake<B, F, K, V, P, Z, G> {
             offering,
             tickets,
             verifier,
-            identity,
             clock,
             key_log,
             protocol_configuration: (),
@@ -463,7 +457,7 @@ pub trait Fails {
 
 type KeyError<P, T> = <<P as CertificateSelection<T>>::Key as SigningKey>::Error;
 
-impl<B, N, K, L, S, P, Q, Z, G> Fails for ServerHandshake<B, N, K, L, S, P, Q, Z, G>
+impl<B, N, K, L, S, P, Z, G> Fails for ServerHandshake<B, N, K, L, S, P, Z, G>
 where
     L: HelloLayers<Error: CallsForAlert>,
     S: TargetSelection<Error: CallsForAlert>,
@@ -472,7 +466,7 @@ where
     type AlertError = ServerAlertError<L::Error, S::Error, KeyError<P, S::Target>>;
 }
 
-impl<B, F, K, V, P, Z, G> Fails for ClientHandshake<B, F, K, V, P, Z, G>
+impl<B, F, K, V, Z, G> Fails for ClientHandshake<B, F, K, V, Z, G>
 where
     V: CertificateVerifier<Error: CallsForAlert>,
 {
@@ -542,9 +536,9 @@ impl<G, H, R: FnMut(&mut ConnectionState, &mut G, H)> Repair<G, H> for R {}
 /// once `repair` has seen it.
 #[call(yields = ServerEvent<B, &'static str>)]
 #[allow(clippy::type_complexity)]
-pub async fn server_run<W, B, N, K, L, S, P, Q, Z, G, O, U, R>(
+pub async fn server_run<W, B, N, K, L, S, P, Z, G, O, U, R>(
     host: &mut impl LentAccess<Family = W>,
-    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U>,
+    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
     start: ServerStart,
     repair: R,
 ) -> Result<
@@ -561,13 +555,12 @@ where
     L: HelloLayers<Error: CallsForAlert + Send + Sync + 'static>,
     S: TargetSelection<Target = &'static str, Error: CallsForAlert + Send + Sync + 'static>,
     P: CertificateSelection<&'static str, Key: SigningKey<Error: Send + Sync + 'static>>,
-    Q: PeerAuthentication<&'static str, Request = !>,
     Z: Clock,
     G: KeyLog,
     O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
     U: ProtocolConfiguration<W, Fault>,
     R: Repair<
-            ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, U>,
+            ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
             ServerHandshakeConfigurationError<Fault>,
         >,
 {
@@ -630,9 +623,9 @@ where
 /// connection closed after the handshake.
 #[call(yields = ClientEvent<B>)]
 #[allow(clippy::type_complexity)]
-pub async fn client_run<W, B, F, K, V, P, Z, G, U, R, T>(
+pub async fn client_run<W, B, F, K, V, Z, G, U, R, T>(
     host: &mut impl LentAccess<Family = W>,
-    config: ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
+    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
     repair: R,
     closed: fn() -> T,
 ) -> Result<T, HandshakeError<ClientAlertError<V::Error>, Fault>>
@@ -644,12 +637,11 @@ where
     F: Offering<B>,
     K: ClientTicketStore,
     V: CertificateVerifier<Error: CallsForAlert + Send + Sync + 'static>,
-    P: ClientCertificateSelection<Presented = !>,
     Z: Clock,
     G: KeyLog,
     U: ProtocolConfiguration<W, Fault>,
     R: Repair<
-            ClientHandshakeConfiguration<B, F, K, V, P, Z, G, U>,
+            ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
             ClientHandshakeConfigurationError<Fault>,
         >,
 {
@@ -706,24 +698,23 @@ fn no_repair<G, H: core::fmt::Debug>(_: &mut ConnectionState, _: &mut G, mistake
     panic!("a mistake in the configuration: {mistake:?}")
 }
 
-type ServerConfiguration<B, N, K, L, S, P, Q, Z, G, O> =
-    ServerHandshakeConfiguration<B, N, K, L, S, P, Q, Z, G, O, ()>;
+type ServerConfiguration<B, N, K, L, S, P, Z, G, O> =
+    ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, ()>;
 
 /// The run of a [`ServerHandshake`] with the observer `O`.
-type ServerCall<B, N, K, L, S, P, Q, Z, G, O> = ServerRun<
+type ServerCall<B, N, K, L, S, P, Z, G, O> = ServerRun<
     B,
     L,
     S,
     P,
     N,
     K,
-    Q,
     Z,
     G,
     O,
     (),
     NoRepair<
-        ServerConfiguration<B, N, K, L, S, P, Q, Z, G, O>,
+        ServerConfiguration<B, N, K, L, S, P, Z, G, O>,
         ServerHandshakeConfigurationError<Fault>,
     >,
 >;
@@ -739,10 +730,10 @@ macro_rules! server_call {
 
         #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
         impl $name {
-            pub fn new<B, N, K, L, S, P, Q, Z, G>(
-                $tls: ServerHandshake<B, N, K, L, S, P, Q, Z, G>,
+            pub fn new<B, N, K, L, S, P, Z, G>(
+                $tls: ServerHandshake<B, N, K, L, S, P, Z, G>,
                 $($argument: $type),*
-            ) -> ServerCall<B, N, K, L, S, P, Q, Z, G, $observer>
+            ) -> ServerCall<B, N, K, L, S, P, Z, G, $observer>
             where
                 B: TlsCrypto + Clone + Send + 'static,
                 N: ParameterChoice<B, &'static str>,
@@ -756,7 +747,6 @@ macro_rules! server_call {
                         &'static str,
                         Key: SigningKey<Error: Send + Sync + 'static>,
                     >,
-                Q: PeerAuthentication<&'static str, Request = !>,
                 Z: Clock,
                 G: KeyLog,
                 $observer: TicketIssueFailureObserver<
@@ -803,7 +793,6 @@ server_call! {
             layers: config.layers,
             targets: config.targets,
             identity: config.identity,
-            peer: config.peer,
             clock: config.clock,
             key_log: config.key_log,
             ticket_issue_failures: RecordTickets(Arc::clone(&outcomes)),
@@ -827,19 +816,18 @@ pub struct Connect;
 
 #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
 impl Connect {
-    pub fn new<B, F, K, V, P, Z, G>(
-        tls: ClientHandshake<B, F, K, V, P, Z, G>,
+    pub fn new<B, F, K, V, Z, G>(
+        tls: ClientHandshake<B, F, K, V, Z, G>,
     ) -> ClientRun<
         B,
         V,
         F,
         K,
-        P,
         Z,
         G,
         (),
         NoRepair<
-            ClientHandshakeConfiguration<B, F, K, V, P, Z, G, ()>,
+            ClientHandshakeConfiguration<B, F, K, V, Z, G, ()>,
             ClientHandshakeConfigurationError<Fault>,
         >,
         !,
@@ -849,7 +837,6 @@ impl Connect {
         F: Offering<B>,
         K: ClientTicketStore,
         V: CertificateVerifier<Error: CallsForAlert + Send + Sync + 'static>,
-        P: ClientCertificateSelection<Presented = !>,
         Z: Clock,
         G: KeyLog,
     {

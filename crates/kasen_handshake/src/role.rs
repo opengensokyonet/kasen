@@ -8,11 +8,34 @@
 
 use crate::schedule::TrafficSecret;
 
+/// One value for each direction of traffic, relative to the local role.
+///
+/// ```
+/// use kasen_handshake::role::{Client, DirectionalValues, HandshakeRole, Server};
+///
+/// fn directions<R: HandshakeRole>() -> DirectionalValues<&'static str> {
+///     R::send_receive("client", "server")
+/// }
+///
+/// assert_eq!(directions::<Client>().send, "client");
+/// assert_eq!(directions::<Client>().receive, "server");
+/// assert_eq!(directions::<Server>().send, "server");
+/// assert_eq!(directions::<Server>().receive, "client");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DirectionalValues<T> {
+    /// The value for traffic sent by this endpoint.
+    pub send: T,
+    /// The value for traffic received by this endpoint.
+    pub receive: T,
+}
+
 mod sealed {
+    use super::DirectionalValues;
+
     pub trait Sealed {
-        /// Orders a pair given as (client, server) into (sent, received) by
-        /// this role.
-        fn send_receive<T>(client: T, server: T) -> (T, T);
+        /// Assigns the client and server values to this role's traffic directions.
+        fn send_receive<T>(client: T, server: T) -> DirectionalValues<T>;
     }
 }
 
@@ -37,14 +60,20 @@ pub struct Server;
 pub struct Client;
 
 impl sealed::Sealed for Server {
-    fn send_receive<T>(client: T, server: T) -> (T, T) {
-        (server, client)
+    fn send_receive<T>(client: T, server: T) -> DirectionalValues<T> {
+        DirectionalValues {
+            send: server,
+            receive: client,
+        }
     }
 }
 
 impl sealed::Sealed for Client {
-    fn send_receive<T>(client: T, server: T) -> (T, T) {
-        (client, server)
+    fn send_receive<T>(client: T, server: T) -> DirectionalValues<T> {
+        DirectionalValues {
+            send: client,
+            receive: server,
+        }
     }
 }
 

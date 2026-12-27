@@ -41,7 +41,6 @@ use kasen_handshake::{
         handshake::{
             ClientHandshakeSettings, EncryptedExtensionsRead, ServerFinishedRead, ServerIdentity,
         },
-        identity::NoClientCertificate,
         offering::PreferenceOffering,
         ticket::TakeOnceTicketMap,
     },
@@ -56,7 +55,6 @@ use kasen_handshake::{
         handshake::{ServerHandshakeCompleted, ServerHandshakeSettings, ServerHelloWritten},
         identity::CertifiedKey,
         layers::PassThroughLayers,
-        peer::NoCertificateRequest,
         targets::SniTargets,
         ticket::ZeroRttOnceTicketTable,
     },
@@ -160,6 +158,7 @@ impl Logged {
 struct Peer {
     connection: quic::Connection,
     writing: CryptoLevel,
+    received_handshake: Vec<u8>,
     error: Option<rustls::Error>,
 }
 
@@ -168,6 +167,7 @@ impl Peer {
         Self {
             connection: connection.into(),
             writing: CryptoLevel::Initial,
+            received_handshake: Vec::new(),
             error: None,
         }
     }
@@ -189,7 +189,10 @@ impl Peer {
             moved = true;
             let space = match level {
                 CryptoLevel::Initial => quic::Space::Initial,
-                CryptoLevel::Handshake => quic::Space::Handshake,
+                CryptoLevel::Handshake => {
+                    self.received_handshake.extend_from_slice(&bytes);
+                    quic::Space::Handshake
+                }
                 CryptoLevel::OneRtt => quic::Space::ApplicationData,
             };
             if self.error.is_none()
@@ -401,7 +404,6 @@ mod server {
             PassThroughLayers,
             targets,
             identity,
-            NoCertificateRequest,
             Arc::clone(&server.clock),
             Arc::clone(&key_log),
             ServerHandshakeSettings::default(),
@@ -684,7 +686,6 @@ mod client {
             .unwrap(),
             Arc::clone(&client.tickets),
             verifier(&client.clock),
-            NoClientCertificate,
             Arc::clone(&client.clock),
             Arc::clone(&key_log),
             ServerTarget::from_host_name("example.com").unwrap(),
@@ -818,6 +819,12 @@ mod client {
             panic!("the peer is not a server")
         };
         assert!(peer.peer_certificates().is_none());
+        // The negotiated suite uses SHA-256. The entire Handshake stream
+        // is an empty Certificate followed immediately by a single Finished.
+        let flight = &connection.peer.received_handshake;
+        assert_eq!(flight.len(), 8 + 4 + 32);
+        assert_eq!(&flight[..8], &[11, 0, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(&flight[8..12], &[20, 0, 0, 32]);
     }
 
     #[test]

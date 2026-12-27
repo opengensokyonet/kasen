@@ -311,7 +311,6 @@ fn drive(case: Case) -> Result<Outcome, Refused> {
                 },
                 sni_targets(&endpoints),
                 CertifiedKey::new(vec![Bytes::from(pki::leaf())], pki::key(2)).unwrap(),
-                NoCertificateRequest,
                 Arc::clone(&endpoints.clock),
                 (),
                 settings,

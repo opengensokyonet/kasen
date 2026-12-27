@@ -385,6 +385,30 @@ impl<C: TlsCrypto> MainParts<C> {
     }
 }
 
+/// The client's key schedule and traffic secrets after verifying the server's Finished.
+pub struct VerifiedServerFinished<C: TlsCrypto> {
+    /// The Main Secret with the server's Finished in the transcript.
+    pub main: MainSecret<Client, C>,
+    /// The client's 1-RTT traffic secrets in both directions.
+    pub one_rtt: OneRttTrafficSecrets,
+}
+
+/// The server's resumption secret and handshake result after verifying the client's Finished.
+pub struct VerifiedClientFinished<C: TlsCrypto> {
+    /// The secret for deriving the PSK of each ticket the server issues.
+    pub resumption: ResumptionSecret<Server, C>,
+    /// The withheld 1-RTT receive secret and the exporter.
+    pub completed: Completed<C>,
+}
+
+/// The client's Finished and the key schedule after adding it to the transcript.
+pub struct ClientFinishedToSend<C: TlsCrypto> {
+    /// The secret for deriving the PSK of each ticket the client receives.
+    pub resumption: ResumptionSecret<Client, C>,
+    /// The encoded Finished message to send at the Handshake level.
+    pub finished: HandshakeMessage,
+}
+
 impl<C: TlsCrypto + Clone> MainSecret<Server, C> {
     /// Gives `key_log` the client's 1-RTT secret, which the server itself
     /// receives with only once the client's Finished is verified
@@ -411,30 +435,33 @@ impl<C: TlsCrypto + Clone> MainSecret<Server, C> {
     pub fn client_finished(
         mut self,
         received: &HandshakeMessage,
-    ) -> Result<(ResumptionSecret<Server, C>, Completed<C>), FinishedError> {
+    ) -> Result<VerifiedClientFinished<C>, FinishedError> {
         let parts = &mut self.parts;
         parts
             .chain
             .read_finished(&parts.client_handshake, received)?;
         let exporter = self.exporter();
         let Self { parts, withheld } = self;
-        Ok((
-            parts.resumption(),
-            Completed {
+        Ok(VerifiedClientFinished {
+            resumption: parts.resumption(),
+            completed: Completed {
                 one_rtt_receive: OneRttReceiveTrafficSecret(withheld),
                 exporter,
             },
-        ))
+        })
     }
 }
 
 impl<C: TlsCrypto + Clone> MainSecret<Client, C> {
     /// Writes the client's Finished, which comes after the server's: the
     /// encoding of the Finished message, in the transcript now.
-    pub fn client_finished(mut self) -> (ResumptionSecret<Client, C>, HandshakeMessage) {
+    pub fn client_finished(mut self) -> ClientFinishedToSend<C> {
         let parts = &mut self.parts;
         let finished = parts.chain.write_finished(&parts.client_handshake);
-        (self.parts.resumption(), finished)
+        ClientFinishedToSend {
+            resumption: self.parts.resumption(),
+            finished,
+        }
     }
 }
 

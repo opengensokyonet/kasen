@@ -16,7 +16,7 @@ use core::{
 };
 use kasen_handshake::{
     cipher_suite::CipherSuite,
-    client::{ServerTarget, handshake::ClientHandshakeSettings, identity::NoClientCertificate},
+    client::{ServerTarget, handshake::ClientHandshakeSettings},
     extension::alpn::ProtocolNameList,
     handshake::HandshakeError,
     message::{HandshakeType, MessageLimits},
@@ -25,7 +25,6 @@ use kasen_handshake::{
         handshake::{ServerHandshakeConfigurationError, ServerHandshakeSettings},
         identity::CertifiedKey,
         layers::PassThroughLayers,
-        peer::NoCertificateRequest,
     },
 };
 use nitori_call::{LentCall, Receiver};

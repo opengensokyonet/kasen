@@ -33,10 +33,11 @@ fn unauthenticated_retry_does_not_update_group_preference() {
     // PreferenceOffering must NOT remember SECP256R1 from the unauthenticated HRR.
     let target = ServerTarget::from_host_name("example.com").unwrap();
     let support = VerifierSupport::new(vec![SignatureScheme::ED25519], false);
-    let (offer, _) = endpoints
+    let offer = endpoints
         .offering
         .offer(&AwsLcBackend, &target, &support)
-        .unwrap();
+        .unwrap()
+        .offer;
     let groups: Vec<NamedGroup> = offer
         .key_share_groups()
         .iter()
@@ -69,10 +70,11 @@ fn authenticated_retry_updates_group_preference() {
     // After server Finished succeeds, PreferenceOffering remembers SECP256R1.
     let target = ServerTarget::from_host_name("example.com").unwrap();
     let support = VerifierSupport::new(vec![SignatureScheme::ED25519], false);
-    let (offer, _) = endpoints
+    let offer = endpoints
         .offering
         .offer(&AwsLcBackend, &target, &support)
-        .unwrap();
+        .unwrap()
+        .offer;
     let groups: Vec<NamedGroup> = offer
         .key_share_groups()
         .iter()

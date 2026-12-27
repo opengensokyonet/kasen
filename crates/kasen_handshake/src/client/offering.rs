@@ -7,9 +7,9 @@
 //! decides by fixed preference orders and remembers the group each server
 //! asked for with a HelloRetryRequest.
 //!
-//! An offer is one interaction: [`Offering::offer`] returns the [`Offer`]
-//! with an [`OfferAttempt`], which the handshake consumes with the group a
-//! HelloRetryRequest asked for, or drops when none did.
+//! [`Offering::offer`] returns a [`PreparedOffer`]. The handshake reports
+//! the group requested by a HelloRetryRequest through [`OfferAttempt`]
+//! after it authenticates the server's Finished.
 
 use crate::{
     cipher_suite::{CipherSuite, SupportedSuite},
@@ -245,6 +245,23 @@ pub enum InvalidOfferError {
     },
 }
 
+/// One ClientHello offer and the means to report an authenticated retry.
+pub struct PreparedOffer<C, A> {
+    /// The parameters to offer in the ClientHello.
+    pub offer: Offer<C>,
+    /// Receives the group requested by a HelloRetryRequest for this offer.
+    pub attempt: A,
+}
+
+impl<C, A: fmt::Debug> fmt::Debug for PreparedOffer<C, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedOffer")
+            .field("offer", &self.offer)
+            .field("attempt", &self.attempt)
+            .finish()
+    }
+}
+
 /// How a client decides what its ClientHello offers.
 ///
 /// The decision may use what the backend and the verifier support, the
@@ -268,7 +285,7 @@ pub trait Offering<C> {
         backend: &C,
         target: &ServerTarget,
         verifier: &VerifierSupport,
-    ) -> Result<(Offer<C>, Self::Attempt), InvalidOfferError>;
+    ) -> Result<PreparedOffer<C, Self::Attempt>, InvalidOfferError>;
 }
 
 /// The outcome of one offer.
@@ -400,7 +417,7 @@ where
         backend: &C,
         target: &ServerTarget,
         verifier: &VerifierSupport,
-    ) -> Result<(Offer<C>, PreferenceAttempt<Y, S>), InvalidOfferError> {
+    ) -> Result<PreparedOffer<C, Self::Attempt>, InvalidOfferError> {
         let suites = self
             .suites
             .iter()
@@ -445,7 +462,7 @@ where
             retried: self.retried.clone(),
             target: target.clone(),
         };
-        Ok((offer, attempt))
+        Ok(PreparedOffer { offer, attempt })
     }
 }
 
@@ -483,7 +500,7 @@ impl<C, Y: Synchronization, S: BuildHasher> OfferAttempt<C> for PreferenceAttemp
 mod tests {
     use super::{
         DuplicateOfferedGroupError, InvalidOfferError, KeyShareGroupNotOfferedError, Offer,
-        OfferAttempt, Offering, PreferenceOffering, VerifierSupport,
+        OfferAttempt, Offering, PreferenceOffering, PreparedOffer, VerifierSupport,
     };
     use crate::{
         cipher_suite::{CipherSuite, SupportedSuite},
@@ -531,11 +548,20 @@ mod tests {
     }
 
     #[test]
+    fn prepared_offer_debug_does_not_require_a_debug_backend() {
+        struct Backend;
+        fn assert_debug<T: core::fmt::Debug>() {}
+
+        assert_debug::<PreparedOffer<Backend, ()>>();
+    }
+
+    #[test]
     fn the_offer_holds_what_the_backend_supports() {
         let target = ServerTarget::from_host_name("example.com").unwrap();
-        let (offer, _attempt) =
+        let offer =
             Offering::<AwsLcBackend>::offer(&offering(), &AwsLcBackend, &target, &verifier())
-                .unwrap();
+                .unwrap()
+                .offer;
         let suites: Vec<_> = offer.suites().iter().map(SupportedSuite::suite).collect();
         assert_eq!(
             suites,
@@ -569,24 +595,26 @@ mod tests {
         let target = ServerTarget::from_host_name("example.com").unwrap();
         let other = ServerTarget::from_host_name("example.net").unwrap();
         let backend = AwsLcBackend;
-        let (_, attempt) = offering.offer(&backend, &target, &verifier()).unwrap();
+        let PreparedOffer { attempt, .. } = offering.offer(&backend, &target, &verifier()).unwrap();
         attempt.retried(backend.named_group(NamedGroup::SECP256R1).unwrap());
-        let (offer, attempt) = offering.offer(&backend, &target, &verifier()).unwrap();
+        let PreparedOffer { offer, attempt } =
+            offering.offer(&backend, &target, &verifier()).unwrap();
         assert_eq!(
             algorithms(offer.key_share_groups()),
             [NamedGroup::SECP256R1]
         );
         // No retry this time: the memory stays.
         drop::<super::PreferenceAttempt<RefCellSynchronization, RandomState>>(attempt);
-        let (offer, _) = offering
+        let offer = offering
             .clone()
             .offer(&backend, &target, &verifier())
-            .unwrap();
+            .unwrap()
+            .offer;
         assert_eq!(
             algorithms(offer.key_share_groups()),
             [NamedGroup::SECP256R1]
         );
-        let (offer, _) = offering.offer(&backend, &other, &verifier()).unwrap();
+        let offer = offering.offer(&backend, &other, &verifier()).unwrap().offer;
         assert_eq!(algorithms(offer.key_share_groups()), [NamedGroup::X25519]);
     }
 
@@ -732,7 +760,10 @@ mod tests {
         )
         .unwrap();
         let target = ServerTarget::from_host_name("example.com").unwrap();
-        let (offer, _) = offering.offer(&AwsLcBackend, &target, &verifier()).unwrap();
+        let offer = offering
+            .offer(&AwsLcBackend, &target, &verifier())
+            .unwrap()
+            .offer;
         assert_eq!(
             algorithms(offer.key_share_groups()),
             [NamedGroup::SECP384R1]
@@ -749,7 +780,10 @@ mod tests {
         )
         .unwrap();
         let target = ServerTarget::from_host_name("example.com").unwrap();
-        let (offer, _) = offering.offer(&AwsLcBackend, &target, &verifier()).unwrap();
+        let offer = offering
+            .offer(&AwsLcBackend, &target, &verifier())
+            .unwrap()
+            .offer;
         assert_eq!(algorithms(offer.key_share_groups()), [x25519, p256]);
     }
 

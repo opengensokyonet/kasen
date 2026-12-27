@@ -151,6 +151,16 @@ impl ClientHelloKey {
     }
 }
 
+/// A ticket recognized among the PSK identities in one ClientHello.
+/// The server still has to check the binder before resuming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpenedTicket<O> {
+    /// Position of the ticket identity in the client's `pre_shared_key` list.
+    pub index: PskIndex,
+    /// The ticket policy's [`Opened`] value for that identity.
+    pub opened: O,
+}
+
 /// How a server issues tickets and opens offered ones.
 ///
 /// `T` is the type of the server's selected target.
@@ -162,7 +172,7 @@ pub trait TicketPolicy<T> {
     type Opened: Opened<T>;
 
     /// The opening of the PSKs of one ClientHello.
-    type Opening<'a, B: 'a>: Future<Output = Option<(PskIndex, Self::Opened)>> + 'a
+    type Opening<'a, B: 'a>: Future<Output = Option<OpenedTicket<Self::Opened>>> + 'a
     where
         Self: 'a;
 
@@ -571,7 +581,7 @@ where
     type Issuing = TableIssuing<T, R, K, Y, S>;
     type Opened = TableOpened<T, Y, S>;
     type Opening<'a, B: 'a>
-        = Ready<Option<(PskIndex, TableOpened<T, Y, S>)>>
+        = Ready<Option<OpenedTicket<Self::Opened>>>
     where
         Self: 'a;
 
@@ -610,7 +620,7 @@ where
                         psk: entry.psk.copy(),
                         state: entry.state.clone(),
                     };
-                    Some((index, opened))
+                    Some(OpenedTicket { index, opened })
                 })
         });
         ready(found)

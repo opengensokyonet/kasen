@@ -137,8 +137,8 @@ mod width;
 /// }
 ///
 /// fn client<C: TlsCrypto + Clone>(authenticated: Authenticated<C>, finished: &HandshakeMessage) {
-///     if let Ok((master, _)) = authenticated.server_finished(finished) {
-///         let _ = master.client_finished();
+///     if let Ok(verified) = authenticated.server_finished(finished) {
+///         let _ = verified.main.client_finished();
 ///     }
 /// }
 /// ```
