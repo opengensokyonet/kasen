@@ -6,7 +6,7 @@ use super::ready;
 use kasen_handshake::{
     clock::ManualClock,
     verify::{
-        AnchorStore, NoRevocationCheck, SpkiDistrustList, SubjectPublicKey, Transparency,
+        AnchorStore, NoRevocationCheck, NoTransparencyCheck, SpkiDistrustList, SubjectPublicKey,
         WebPkiVerifier,
     },
 };
@@ -14,7 +14,6 @@ use nitori_crypto::{SignatureScheme, SigningKey};
 use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
 use nitori_sync::MutexSynchronization;
 use std::sync::Arc;
-use time::UtcDateTime;
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
@@ -111,20 +110,29 @@ pub fn authority() -> Vec<Vec<u8>> {
 
 /// The extensions of the certificate of a server for example.com.
 pub fn server() -> Vec<Vec<u8>> {
+    dns_name_and_eku(1) // id-kp-serverAuth
+}
+
+/// The same DNS name, but with only the clientAuth purpose.
+pub fn client_only() -> Vec<Vec<u8>> {
+    dns_name_and_eku(2) // id-kp-clientAuth
+}
+
+fn dns_name_and_eku(purpose: u8) -> Vec<Vec<u8>> {
     let alternative_names = extension(
         &[0x55, 0x1d, 0x11],
         false,
         &seq(&[&tlv(0x82, b"example.com")]),
     );
-    let server_auth = extension(
+    let extended_key_usage = extension(
         &[0x55, 0x1d, 0x25],
         false,
         &seq(&[&tlv(
             0x06,
-            &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01],
+            &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, purpose],
         )]),
     );
-    vec![alternative_names, server_auth]
+    vec![alternative_names, extended_key_usage]
 }
 
 /// The root, self-signed by `key(1)`.
@@ -150,25 +158,6 @@ pub fn leaf() -> Vec<u8> {
         &server(),
         &key(1),
     )
-}
-
-/// An explicit no-op CT policy for tests whose synthetic certificates carry no
-/// SCTs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoTransparencyCheck;
-
-impl<C> Transparency<C> for NoTransparencyCheck {
-    type Error = !;
-
-    fn check(
-        &self,
-        _backend: &C,
-        _leaf: &[u8],
-        _issuer_spki: &[u8],
-        _now: UtcDateTime,
-    ) -> Result<(), !> {
-        Ok(())
-    }
 }
 
 pub type Verifier = WebPkiVerifier<

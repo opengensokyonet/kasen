@@ -161,7 +161,7 @@ pub struct EmptyChainError;
 /// rustls-pki-types implements the error trait of the standard library for
 /// it only with its `std` feature; this type implements
 /// `core::error::Error` for it, and shows it as rustls-pki-types does.
-pub struct PemError(pem::Error);
+pub struct PemError(pub(crate) pem::Error);
 
 impl PemError {
     /// The PEM reader's failure.

@@ -19,7 +19,8 @@
 //! - [`Revocation`]: revocation. [`NoRevocationCheck`] does not check.
 //! - [`Transparency`]: Certificate Transparency.
 //!   [`transparency::EmbeddedSctPolicy`] requires embedded SCTs by Chrome's
-//!   rules.
+//!   rules. [`NoTransparencyCheck`] skips CT only for use with explicitly
+//!   trusted private CAs or in tests.
 //!
 //! The time comes from a [`Clock`].
 //!
@@ -32,6 +33,7 @@ use crate::{
     client::{ServerTarget, offering::VerifierSupport},
     clock::Clock,
     message::certificate::CertificateEntry,
+    server::identity::PemError,
 };
 use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use bytes::Bytes;
@@ -46,6 +48,7 @@ use nitori_sync::{SharedState as _, Synchronization};
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, ServerName,
     SignatureVerificationAlgorithm, TrustAnchor, UnixTime, alg_id,
+    pem::{self, PemObject},
 };
 use snafu::{ResultExt, Snafu};
 use time::UtcDateTime;
@@ -185,6 +188,31 @@ impl<Y: Synchronization> AnchorStore<Y> {
         })
     }
 
+    /// Loads every CERTIFICATE section of `pem` as a trusted root, in
+    /// order. Other sections and text outside sections are skipped.
+    ///
+    /// Supply only certificates you trust as anchors. As with
+    /// [`Self::from_certificates`], webpki extracts the anchors without
+    /// verifying the certificates' signatures or requiring self-signatures.
+    ///
+    /// # Errors
+    ///
+    /// [`RootsFromPemError`] if the PEM is malformed, contains no
+    /// certificates, or any certificate cannot be read as a trust anchor.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, RootsFromPemError> {
+        let mut roots = Vec::new();
+        for (index, certificate) in CertificateDer::pem_slice_iter(pem).enumerate() {
+            let certificate = certificate.context(MalformedSnafu)?;
+            roots.push(anchor(index, &certificate).context(InvalidRootSnafu)?);
+        }
+        if roots.is_empty() {
+            return EmptySnafu.fail();
+        }
+        Ok(Self {
+            anchors: Y::share(roots.into()),
+        })
+    }
+
     /// Replaces the anchors with those of `certificates`; verifications in
     /// progress keep their snapshot.
     ///
@@ -208,12 +236,38 @@ fn anchors<'a>(
     certificates
         .into_iter()
         .enumerate()
-        .map(|(index, der)| {
-            webpki::anchor_from_trusted_cert(&CertificateDer::from(der))
-                .map(|anchor| anchor.to_owned())
-                .context(InvalidAnchorSnafu { index })
-        })
+        .map(|(index, der)| anchor(index, &CertificateDer::from(der)))
         .collect()
+}
+
+fn anchor(
+    index: usize,
+    certificate: &CertificateDer<'_>,
+) -> Result<TrustAnchor<'static>, InvalidAnchorError> {
+    webpki::anchor_from_trusted_cert(certificate)
+        .map(|anchor| anchor.to_owned())
+        .context(InvalidAnchorSnafu { index })
+}
+
+/// An [`AnchorStore`] could not be built from PEM.
+#[derive(Debug, Snafu)]
+pub enum RootsFromPemError {
+    /// The PEM reader rejected a section.
+    #[snafu(display("malformed PEM"))]
+    Malformed {
+        /// The PEM reader's failure.
+        #[snafu(source(from(pem::Error, PemError)))]
+        source: PemError,
+    },
+    /// The text has no CERTIFICATE section.
+    #[snafu(display("no certificate in PEM"))]
+    Empty,
+    /// A certificate cannot be read as a trust anchor.
+    #[snafu(display("root certificate invalid"))]
+    InvalidRoot {
+        /// The zero-based index among CERTIFICATE sections and the cause.
+        source: InvalidAnchorError,
+    },
 }
 
 impl<Y: Synchronization> TrustAnchors for AnchorStore<Y> {
@@ -331,6 +385,24 @@ impl Revocation for NoRevocationCheck {
     type Error = !;
 
     fn check(&self, _path: &VerifiedPath<'_>) -> Result<(), !> {
+        Ok(())
+    }
+}
+
+/// Skips Certificate Transparency (CT) for every path in a [`WebPkiVerifier`].
+///
+/// Use only in tests or with a trust store restricted to explicitly trusted,
+/// controlled private CAs. This policy does not distinguish private roots
+/// from public ones. **Never use it for public WebPKI certificates.** Public
+/// WebPKI verification requires a policy that enforces CT, such as
+/// [`transparency::EmbeddedSctPolicy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NoTransparencyCheck;
+
+impl<C> Transparency<C> for NoTransparencyCheck {
+    type Error = !;
+
+    fn check(&self, _: &C, _: &[u8], _: &[u8], _: UtcDateTime) -> Result<(), !> {
         Ok(())
     }
 }

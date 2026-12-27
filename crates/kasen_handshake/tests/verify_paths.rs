@@ -6,15 +6,15 @@ mod common;
 use bytes::Bytes;
 use common::{
     now,
-    pki::{NoTransparencyCheck, authority, certificate, key, server, spki},
+    pki::{authority, certificate, client_only, key, server, spki},
 };
 use kasen_handshake::{
     client::ServerTarget,
     clock::ManualClock,
     message::certificate::CertificateEntry,
     verify::{
-        AnchorStore, NoRevocationCheck, PathPosition, SpkiDistrustList, SubjectPublicKey,
-        Transparency, VerifyCertificateChainError, WebPkiVerifier,
+        AnchorStore, NoRevocationCheck, NoTransparencyCheck, PathPosition, SpkiDistrustList,
+        SubjectPublicKey, Transparency, VerifyCertificateChainError, WebPkiVerifier,
     },
 };
 use nitori_crypto_aws_lc::AwsLcBackend;
@@ -135,6 +135,29 @@ fn intermediates_out_of_order_make_a_path() {
         };
         assert_eq!(position, PathPosition::Intermediate { depth });
     }
+}
+
+#[test]
+fn skipping_transparency_still_requires_server_auth() {
+    let verifier = verifier(NoTransparencyCheck);
+    let issuer = LOWER.issued_by(ROOT_B);
+    let chain = [leaf(), issuer.clone()];
+    verify(&verifier, &chain, &[]).unwrap();
+
+    let client = certificate(
+        3,
+        LOWER.0,
+        "example.com",
+        key(2).public_key(),
+        &client_only(),
+        &key(LOWER.1),
+    );
+    let error = verify(&verifier, &[client, issuer], &[]).unwrap_err();
+    assert!(
+        matches!(&error, VerifyCertificateChainError::Path { source }
+        if matches!(source.get(), webpki::Error::RequiredEkuNotFoundContext(_))),
+        "{error:?}"
+    );
 }
 
 /// A path that is refused does not end the search. With either root
