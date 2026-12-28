@@ -11,6 +11,7 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | Package | What it is | `no_std` |
 | --- | --- | --- |
 | [`crates/kasen_handshake`](crates/kasen_handshake/README.md) | The TLS 1.3 handshake for QUIC. | yes |
+| [`crates/kasen_platform_verifier`](crates/kasen_platform_verifier/src/lib.rs) | TLS server certificate verification with system trust on Linux, Windows and macOS. | no |
 
 ## Specifications
 

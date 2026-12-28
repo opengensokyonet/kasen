@@ -24,3 +24,28 @@ jobs:
         run: cargo fetch --locked
       - name: Run all checks
         run: scripts/check.sh
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      # Permit the pinned AWS-LC package's bundled objects if NASM is absent.
+      AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustc --version --verbose
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Check all targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test all targets
+        run: cargo test --locked --workspace --all-targets
+      - name: Test documentation
+        run: cargo test --locked --workspace --doc
