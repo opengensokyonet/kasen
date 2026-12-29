@@ -56,6 +56,17 @@ where
         cx: &mut Context<'_>,
         fragmented: bool,
     ) -> Poll<Result<Fragment, StreamError<I>>> {
+        let packet = ready!(self.read_packet(cx, fragmented))?;
+        let fragment = record::decode(packet, self.receive.as_mut())?;
+        fragment.check_interleaving(fragmented)?;
+        Poll::Ready(Ok(fragment))
+    }
+
+    pub fn read_packet(
+        &mut self,
+        cx: &mut Context<'_>,
+        fragmented: bool,
+    ) -> Poll<Result<Vec<u8>, StreamError<I>>> {
         loop {
             let goal = if self.input.len() < 5 {
                 5
@@ -69,10 +80,7 @@ where
                 5 + length
             };
             if self.input.len() == goal {
-                let packet = core::mem::take(&mut self.input);
-                let fragment = record::decode(packet, self.receive.as_mut())?;
-                fragment.check_interleaving(fragmented)?;
-                return Poll::Ready(Ok(fragment));
+                return Poll::Ready(Ok(core::mem::take(&mut self.input)));
             }
             let left = goal - self.input.len();
             let mut out = (&mut self.input).limit(left);

@@ -143,7 +143,8 @@ pub struct EarlyDataOffered {
     /// The 0-RTT secret.
     pub secret: ZeroRttSendTrafficSecret,
     /// The server's transport parameters of the ticket's connection, which
-    /// 0-RTT keeps to (RFC 9000 §7.4.1).
+    /// 0-RTT keeps to (RFC 9000 §7.4.1). For records, read the byte
+    /// allowance with [`crate::profile::RecordProfile::ticket_limit`].
     pub transport_parameters: Bytes,
     /// The application protocol of the ticket's connection.
     pub application_protocol: Option<ProtocolName<Bytes>>,
@@ -279,7 +280,8 @@ pub fn client_hello<C: TlsCrypto + Clone>(
 
 /// Makes the first ClientHello under the given transport profile.
 /// QUIC always sends an empty legacy session ID. TLS records use
-/// `session_id`, ignore QUIC transport parameters and never offer early data.
+/// `session_id`, ignore QUIC transport parameters and require a positive
+/// ticket byte allowance before offering early data.
 ///
 /// # Errors
 ///
@@ -320,7 +322,12 @@ pub fn client_hello_for<P: TransportProfile, C: TlsCrypto + Clone>(
     });
     let zero_rtt_suite = ticket.as_ref().and_then(|offered| {
         let ticket = &offered.ticket;
-        if !P::QUIC || !early_data || !ticket.early_data {
+        if !early_data
+            || !ticket.early_data
+            || (!P::QUIC
+                && crate::profile::RecordProfile::ticket_limit(&ticket.transport_parameters)
+                    .is_none())
+        {
             return None;
         }
         let protocol_offered = match (&ticket.application_protocol, &application_protocols) {

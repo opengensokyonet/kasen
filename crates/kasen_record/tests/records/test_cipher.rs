@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub enum Shape {
     FinishedSuffix,
     TypedPayload,
+    ExtraByte,
 }
 
 struct TestCipher<T>(T, Shape);
@@ -28,11 +29,21 @@ impl MessageEncrypter for TestCipher<Box<dyn MessageEncrypter>> {
         msg: OutboundPlainMessage<'_>,
         seq: u64,
     ) -> Result<OutboundOpaqueMessage, rustls::Error> {
-        if matches!(self.1, Shape::TypedPayload) {
+        if matches!(self.1, Shape::TypedPayload | Shape::ExtraByte) {
             if msg.typ != ContentType::ApplicationData {
                 return self.0.encrypt(msg, seq);
             }
-            let bytes = msg.payload.to_vec();
+            let mut bytes = msg.payload.to_vec();
+            if matches!(self.1, Shape::ExtraByte) {
+                bytes.push(42);
+                return self.0.encrypt(
+                    OutboundPlainMessage {
+                        payload: bytes.as_slice().into(),
+                        ..msg
+                    },
+                    seq,
+                );
+            }
             return self.0.encrypt(
                 OutboundPlainMessage {
                     typ: ContentType::from(bytes[0]),
@@ -101,9 +112,15 @@ pub fn provider(shape: Shape) -> Arc<CryptoProvider> {
         aead_alg: &TestCipher(BASE.aead_alg, Shape::TypedPayload),
         ..*BASE
     };
+    static EXTRA: Tls13CipherSuite = Tls13CipherSuite {
+        common: CipherSuiteCommon { ..BASE.common },
+        aead_alg: &TestCipher(BASE.aead_alg, Shape::ExtraByte),
+        ..*BASE
+    };
     let suite = match shape {
         Shape::FinishedSuffix => &SUFFIX,
         Shape::TypedPayload => &TYPED,
+        Shape::ExtraByte => &EXTRA,
     };
     Arc::new(CryptoProvider {
         cipher_suites: vec![suite.into()],

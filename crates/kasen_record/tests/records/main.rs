@@ -3,7 +3,9 @@
 
 mod boundaries;
 mod controls;
+mod early_data;
 mod interop;
+mod mtls;
 mod openssl;
 #[allow(dead_code)]
 #[path = "../../../kasen_handshake/tests/common/pki.rs"]
@@ -98,6 +100,14 @@ fn protocol(name: &'static [u8]) -> ProtocolName<Bytes> {
 
 impl Endpoints {
     fn new() -> Self {
+        Self::with_ticket_policy(false)
+    }
+
+    fn with_early_data() -> Self {
+        Self::with_ticket_policy(true)
+    }
+
+    fn with_ticket_policy(early_data: bool) -> Self {
         let clock = Arc::new(ManualClock::new(
             UtcDateTime::UNIX_EPOCH + Duration::from_secs(1_793_750_400),
         ));
@@ -112,7 +122,7 @@ impl Endpoints {
                 clock.clone(),
                 2,
                 TicketLifetime::new(3600).unwrap(),
-                false,
+                early_data,
                 16,
             ),
             clock,

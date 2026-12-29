@@ -334,8 +334,17 @@ pub struct MainSecret<R: HandshakeRole, C: TlsCrypto> {
 }
 
 impl<R: HandshakeRole, C: TlsCrypto + Clone> MainSecret<R, C> {
-    /// Adds the bytes of a message: the client's Certificate and
-    /// CertificateVerify, as they are sent or received.
+    /// RFC 8446 §4.4.3 input to the client's CertificateVerify, after the
+    /// nonempty client Certificate has been added to the transcript.
+    pub fn client_certificate_verify_content(&self) -> CertificateVerifyContent {
+        CertificateVerifyContent::new(
+            &self.parts.chain.current(),
+            b"TLS 1.3, client CertificateVerify",
+        )
+    }
+
+    /// Adds EndOfEarlyData, client Certificate or CertificateVerify
+    /// as sent or received.
     pub fn add(mut self, message: &[u8]) -> Self {
         self.parts.chain.add(message);
         self
@@ -699,8 +708,8 @@ pub struct Completed<C: TlsCrypto> {
     pub exporter: Exporter<C>,
 }
 
-/// The content a server's CertificateVerify signs: 64 spaces, the context
-/// string of a server, a zero byte and the transcript hash
+/// The content CertificateVerify signs: 64 spaces, the role-specific
+/// context string, a zero byte and the transcript hash
 /// (RFC 9846 §4.5.2).
 #[derive(Clone, Copy)]
 pub struct CertificateVerifyContent {
@@ -710,7 +719,10 @@ pub struct CertificateVerifyContent {
 
 impl CertificateVerifyContent {
     fn server(hash: &Digest) -> Self {
-        let context = b"TLS 1.3, server CertificateVerify";
+        Self::new(hash, b"TLS 1.3, server CertificateVerify")
+    }
+
+    fn new(hash: &Digest, context: &[u8; 33]) -> Self {
         let mut bytes = [0x20; 64 + 33 + 1 + 48];
         bytes[64..97].copy_from_slice(context);
         bytes[97] = 0;

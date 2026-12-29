@@ -84,8 +84,8 @@ pub trait ServerTransport<T>: ReceiverFamily {
     /// RFC 9001 §4.6.3).
     ///
     /// With [`record_handshake`], `peer` is empty. The adapter supplies
-    /// the resumption scope only. Its transport parameters and early data
-    /// flag are ignored.
+    /// the resumption scope and may accept early data within its record
+    /// limit. Its QUIC transport parameters are ignored.
     ///
     /// # Errors
     ///
@@ -235,6 +235,38 @@ pub trait FirstMessageSource: ReceiverFamily {
 pub trait ServerConnection<C: TlsCrypto, T, F>:
     ServerHandshakeCapability<T> + CryptoReceiveWindow + FirstMessageSource
 {
+    /// The record byte limit to advertise for tickets permitting 0-RTT.
+    /// Absent by default. QUIC never consults this setting.
+    fn record_early_data_limit<'v>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+    ) -> Option<crate::extension::early_data::MaxEarlyDataSize>
+    where
+        Self: 'v,
+    {
+        let _ = view;
+        None
+    }
+
+    /// The first ClientHello offered early data. The record adapter can
+    /// now open its bounded rejection window, including across a retry.
+    fn record_early_data_offered<'v>(view: Pin<&mut Self::ReceiverView<'v>>)
+    where
+        Self: 'v,
+    {
+        let _ = view;
+    }
+
+    /// Confirm a record boundary and install the handshake receive key.
+    fn end_early_input<'v>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+    ) -> Result<(), <Self as ServerTransport<T>>::Error>
+    where
+        Self: 'v,
+    {
+        let _ = view;
+        Ok(())
+    }
+
     /// Installs the Handshake keys, and the 0-RTT key when the handshake
     /// admits 0-RTT, once the ServerHello is written. The connection opens
     /// its window at Handshake, of at least `receive_window` bytes.
@@ -516,8 +548,8 @@ pub type RunServerHandshakeError<A, G, F, E> = RunHandshakeError<
 ///
 /// The adapter receives the first opened ClientHello's legacy session ID
 /// through `on_hello` for the compatibility ChangeCipherSpec (RFC 8446
-/// Appendix D.4). The handshake checks both ClientHellos on retry. It
-/// never accepts early data or sends a ticket allowing it.
+/// Appendix D.4). The handshake checks both ClientHellos on retry. Early
+/// data requires a record limit and the ticket policy's replay admission.
 ///
 /// # Errors
 ///
@@ -555,6 +587,61 @@ where
     O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
     U: ProtocolConfiguration<W, <W as ServerTransport<S::Target>>::Error>,
 {
-    let issuance = function::complete(RecordProfile, io, config, None, on_hello).await?;
+    let issuance = function::complete(RecordProfile, io, config, None, on_hello, None).await?;
     function::issue_tickets(RecordProfile, io, issuance).await
+}
+
+/// Like [`record_handshake`], requesting a client certificate when configured.
+/// An enabled policy disables PSK acceptance and issuance. On success the
+/// result contains the authenticated DER chain, leaf first, or an empty
+/// vector for an anonymous client.
+///
+/// # Errors
+///
+/// Like [`record_handshake`]. The adapter maps client authentication failures
+/// through `on_error` and must send the corresponding fatal alert.
+#[allow(clippy::type_complexity)]
+pub async fn record_handshake_with_auth<A, W, B, N, K, L, S, P, Z, G, O, U>(
+    io: &mut A,
+    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
+    on_hello: impl FnOnce(
+        &mut A,
+        LegacySessionId,
+    ) -> Result<(), <W as ServerTransport<S::Target>>::Error>,
+    auth: Option<crate::client_auth::ServerClientAuth>,
+    on_error: fn(crate::client_auth::ClientAuthError) -> <W as ServerTransport<S::Target>>::Error,
+) -> Result<
+    alloc::vec::Vec<Bytes>,
+    HandshakeError<
+        ServerAlertError<L::Error, S::Error, <P::Key as SigningKey>::Error>,
+        <W as ServerTransport<S::Target>>::Error,
+    >,
+>
+where
+    A: LentAccess<Family = W>,
+    W: ServerConnection<B, S::Target, SharedServerAlertError<L, S, P>>,
+    B: TlsCrypto + Clone,
+    N: ParameterChoice<B, S::Target>,
+    K: TicketPolicy<S::Target>,
+    L: HelloLayers,
+    L::Error: CallsForAlert,
+    S: TargetSelection,
+    S::Error: CallsForAlert,
+    S::Target: Clone + PartialEq,
+    P: CertificateSelection<S::Target>,
+    Z: Clock,
+    G: KeyLog,
+    O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
+    U: ProtocolConfiguration<W, <W as ServerTransport<S::Target>>::Error>,
+{
+    let mut chain = alloc::vec::Vec::new();
+    let client_auth = auth.map(|policy| function::ClientAuthentication {
+        policy,
+        on_error,
+        chain: &mut chain,
+    });
+    let issuance =
+        function::complete(RecordProfile, io, config, None, on_hello, client_auth).await?;
+    function::issue_tickets(RecordProfile, io, issuance).await?;
+    Ok(chain)
 }

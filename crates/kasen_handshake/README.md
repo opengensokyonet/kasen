@@ -10,9 +10,9 @@ protection.
 
 [`profile::RecordProfile`] selects the record transport rules. The
 `kasen_record` crate supplies record framing, protection, alerts and the
-authenticated application stream. Its client and server use the same
-authentication and ticket policies as the QUIC handshake. The two
-transports need distinct resumption scopes.
+authenticated application stream. Client certificate authentication and
+byte-limited early data are opt-in. The two transports need distinct
+resumption scopes.
 
 It builds without the standard library, with `alloc`. The default `std`
 feature adds `clock::SystemClock`, which reads the system's clock, and turns
@@ -35,6 +35,8 @@ library that has 64-bit atomics.
 - [`clock`]: the current time, as a capability.
 - [`key_log`]: the secrets of a handshake, for debugging tools, as a
   capability that logs nothing by default.
+- [`client_auth`] provides client identities and server policies for
+  handshake-time client authentication over TLS records.
 - [`verify`]: verification of a server's certificate chain, with
   rustls-webpki and Certificate Transparency.
 - [`server`], [`client`]: the capabilities each role's handshake
@@ -55,7 +57,7 @@ extension types, the handshake types, the alert descriptions and the
 protocol versions. The handshake messages, each with its extensions, are
 ClientHello, ServerHello and HelloRetryRequest, EncryptedExtensions,
 CertificateRequest, Certificate with X.509 certificates or a raw public key,
-CertificateVerify, Finished, NewSessionTicket, KeyUpdate, and the message_hash message of
+CertificateVerify, Finished, EndOfEarlyData, NewSessionTicket, KeyUpdate, and the message_hash message of
 the transcript.
 
 A whole handshake message is collected from the bytes of an encryption level,
@@ -130,8 +132,16 @@ The functions are written with public items alone: the messages, the checks in
 [`client::checks`], and the key schedule those lead to. A handshake that needs
 another order is a function of the application's own over the same items.
 
-The functions do not yet open encrypted ClientHello layers or authenticate
-clients with certificates.
+Over records, [`client::handshake::record_handshake_with_auth`] presents
+a configured client identity only after verifying the server's Finished.
+[`server::handshake::record_handshake_with_auth`] requests either optional
+or mandatory authentication. The caller verifies the client chain and
+returns its leaf key. The handshake verifies possession of the key and
+the client's Finished before returning the chain. Configuring a client
+identity or server client authentication policy disables PSK resumption on
+that side because tickets do not bind client identities.
+
+The functions do not yet open encrypted ClientHello layers.
 
 ## Shared state
 

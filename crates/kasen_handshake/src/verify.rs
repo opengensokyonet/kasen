@@ -476,6 +476,21 @@ const ALGORITHMS: &[(SignatureScheme, AlgorithmIdentifier, AlgorithmIdentifier)]
     ),
 ];
 
+/// Match the signature AlgorithmIdentifier on a locally configured X.509
+/// certificate against a peer's certificate signature preferences.
+pub(crate) fn certificate_signature_allowed(der: &[u8], offered: &[SignatureScheme]) -> bool {
+    let signature = || {
+        let mut certificate = der::Reader::new(der::Reader::single(der, der::SEQUENCE)?);
+        certificate.expect(der::SEQUENCE)?;
+        Ok::<_, MalformedDerError>(certificate.expect(der::SEQUENCE)?.contents)
+    };
+    signature().is_ok_and(|identifier| {
+        ALGORITHMS.iter().any(|(scheme, _, algorithm)| {
+            algorithm.as_ref() == identifier && offered.contains(scheme)
+        })
+    })
+}
+
 /// One certificate signature algorithm for webpki, verified by the
 /// backend.
 ///

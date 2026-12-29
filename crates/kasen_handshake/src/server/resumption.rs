@@ -206,7 +206,7 @@ impl<C: TlsCrypto + Clone, T, S, O, R: TransportProfile> VerifiedResumption<C, T
         self.selection.with_psk(self.early, self.index)
     }
 
-    /// Resumes, and on QUIC admits 0-RTT when all of these hold: no
+    /// Resumes and admits 0-RTT when all of these hold: no
     /// HelloRetryRequest was sent (RFC 9846 §4.3.10), the ticket is the
     /// first identity and the ClientHello has `early_data` (§4.3.10), the
     /// ticket allows it, its suite and application protocol are those of
@@ -234,7 +234,9 @@ impl<C: TlsCrypto + Clone, T, S, O, R: TransportProfile> VerifiedResumption<C, T
         } = self;
         let suite = selection.suite();
         let state = opened.state();
-        let allowed = R::QUIC
+        let allowed = (R::QUIC
+            || crate::profile::RecordProfile::ticket_limit(&state.resumable.transport_parameters)
+                .is_some())
             && !selection.retried()
             && index == PskIndex::new(0)
             && selection.hello().offers_early_data()

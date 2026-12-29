@@ -72,7 +72,7 @@ fn server_hello_and_retry_must_end_the_record() {
     }
 }
 
-async fn expect_unexpected_message(mut io: Io, tls: impl Into<Connection>) {
+pub(super) async fn expect_unexpected_message(mut io: Io, tls: impl Into<Connection>) {
     let mut tls = tls.into();
     loop {
         let mut bytes = Vec::new();

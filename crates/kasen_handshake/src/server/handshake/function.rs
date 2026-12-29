@@ -1,37 +1,35 @@
 // Compiled together with handshake_io outside the crate by
 // tests/external_handshake.rs, using only the public API.
 
+// Also loaded through tests/external_handshake.rs.
+#[path = "function/encoding.rs"]
+mod encoding;
+use encoding::{encode_encrypted_extensions, encode_hello_retry_request, encode_server_hello};
+
 use crate::{
     alert::CallsForAlert,
+    client_auth::{ClientAuthError, ServerClientAuth},
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInputExt as _, CryptoLevel, CryptoOutputExt as _},
-    extension::{
-        InvalidExtensionBlockError, OpaqueData, alpn::ProtocolName, early_data::MaxEarlyDataSize,
-        key_share::KeyShareEntry,
-    },
+    extension::early_data::MaxEarlyDataSize,
     handshake::{
         HandshakeError, LegacySessionIdError, ProtocolConfiguration, ReturnedHandshakeError,
         RunHandshakeError,
     },
-    handshake_io::{alert, finish_handshake, transport, unless_closed},
+    handshake_io::{
+        alert, encode, encode_certificate, encode_certificate_verify, finish_handshake, transport,
+        unless_closed,
+    },
     key_log::{KeyLog, KeyLogLabel},
     message::{
         HandshakeMessage, HelloRandom, LegacySessionId, MessageLimits, ReceivedMessageType,
-        certificate::{Certificate, CertificateEntry, CertificateList, codec::write_certificate},
-        certificate_verify::{CertificateVerify, codec::write_certificate_verify},
+        certificate_request::codec::write_certificate_request,
         client_hello::{ClientHello, ClientHelloExtension},
         codec::read_expected_handshake_message,
-        encrypted_extensions::{
-            EncryptedExtensions, EncryptedExtensionsExtension, codec::write_encrypted_extensions,
-        },
         new_session_ticket::{
             NewSessionTicket, NewSessionTicketExtension, TicketNonce,
             codec::write_new_session_ticket,
-        },
-        server_hello::{
-            HelloRetryRequest, HelloRetryRequestExtension, ServerHello, ServerHelloExtension,
-            codec::{write_hello_retry_request, write_server_hello},
         },
     },
     profile::{QuicProfile, TransportProfile},
@@ -50,20 +48,16 @@ use crate::{
         identity::CertificateSelection,
         layers::{AcceptedHello, HelloLayers},
         resumption::{ResumptionDecision, VerifiedResumption},
-        selection::{
-            RetryRequest, Selection, SelectionOutcome, ServerEarlySecret, ServerHelloSecrets,
-        },
+        selection::{Selection, SelectionOutcome, ServerHelloSecrets},
         targets::TargetSelection,
         ticket::{Issuing, RemainingResumption, Resumable, TicketPolicy, TicketSlot},
     },
-    vector::LengthOutOfRangeError,
-    version::ProtocolVersion,
 };
 use alloc::{vec, vec::Vec};
 use bytes::Bytes;
 use core::time::Duration;
 use nitori_call::{LentAccess, ReceiverAccess};
-use nitori_crypto::{HashAlgorithm, KeyShare, Random, Signature, SignatureScheme, SigningKey};
+use nitori_crypto::{HashAlgorithm, Random, SignatureScheme, SigningKey};
 use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 use time::UtcDateTime;
 
@@ -158,7 +152,7 @@ where
     };
 
     let (completed, error) =
-        match complete(QuicProfile, &mut io, config, first, |_, _| Ok(())).await {
+        match complete(QuicProfile, &mut io, config, first, |_, _| Ok(()), None).await {
             Ok(issuance) => match issue_tickets(QuicProfile, &mut io, issuance).await {
                 Ok(()) => return Ok(()),
                 Err(error) => (true, error),
@@ -191,6 +185,13 @@ pub(super) struct TicketIssuance<B: TlsCrypto, I, Z, O> {
     resumption: ResumptionSecret<Server, B>,
     authenticated_at: UtcDateTime,
     max_resumption_lifetime: Option<Duration>,
+    record_limit: Option<MaxEarlyDataSize>,
+}
+
+pub(super) struct ClientAuthentication<'a, E> {
+    pub(super) policy: ServerClientAuth,
+    pub(super) on_error: fn(ClientAuthError) -> E,
+    pub(super) chain: &'a mut Vec<Bytes>,
 }
 
 /// Runs the handshake until it is complete. `None` when the client can use no
@@ -205,6 +206,7 @@ pub(super) async fn complete<R: TransportProfile, A, W, B, N, K, L, S, P, Z, G, 
         &mut A,
         LegacySessionId,
     ) -> Result<(), <W as ServerTransport<S::Target>>::Error>,
+    client_auth: Option<ClientAuthentication<'_, <W as ServerTransport<S::Target>>::Error>>,
 ) -> Result<Option<TicketIssuance<B, K::Issuing, Z, O>>, Failed<L, S, P, W>>
 where
     A: LentAccess<Family = W>,
@@ -253,6 +255,9 @@ where
     let hello = CheckedClientHello::<_, R>::check_for(accepted)?;
     if !R::QUIC {
         on_hello(io, *hello.client_hello().legacy_session_id()).map_err(transport)?;
+        if hello.offers_early_data() {
+            io.with(|view| W::record_early_data_offered(view.into_pin()));
+        }
     }
     let selected = unless_closed!(io, W, targets.select(hello.client_hello()))
         .map_err(|source| alert(ServerAlertError::Target { source }))?;
@@ -293,10 +298,12 @@ where
     .map_err(transport)?;
 
     // The offered ticket. A binder that does not match ends the handshake.
-    let psk_dhe = selection.hello().psk_dhe();
+    // RFC 8446 §4.3.2 forbids CertificateRequest with PSK. No ticket
+    // carries the verified client identity, so do not mint one either.
+    let psk_dhe = client_auth.is_none() && selection.hello().psk_dhe();
     let opened = match selection.hello().offered_psks() {
-        Some(offered) => unless_closed!(io, W, tickets.open(offered)),
-        None => None,
+        Some(offered) if client_auth.is_none() => unless_closed!(io, W, tickets.open(offered)),
+        _ => None,
     };
     let scope = io.resumption_scope();
     let decision = VerifiedResumption::verify(
@@ -320,8 +327,14 @@ where
             decision.ticket_state(),
         )
         .map_err(transport)?;
+    let record_limit = if R::QUIC {
+        None
+    } else {
+        io.with(|view| W::record_early_data_limit(view.into_pin()))
+            .filter(|size| size.get() != 0)
+    };
     let (early, zero_rtt) = match decision {
-        ResumptionDecision::Verified(resumption) if !R::QUIC => {
+        ResumptionDecision::Verified(resumption) if !R::QUIC && record_limit.is_none() => {
             (resumption.without_early_data(), None)
         }
         ResumptionDecision::Verified(resumption) => {
@@ -382,7 +395,13 @@ where
         selected: selected.clone(),
         zero_rtt,
     };
-    let receive_window = limits.server_receive_window(CryptoLevel::Handshake);
+    let mut receive_window = limits.server_receive_window(CryptoLevel::Handshake);
+    if client_auth.is_some() {
+        // The longest of Certificate, CertificateVerify and Finished,
+        // including the four-byte handshake header.
+        let limit = limits.certificate.max(limits.certificate_verify);
+        receive_window = receive_window.max(4 + limit.get() as usize);
+    }
     io.with(|view| W::handshake_keys(view.into_pin(), written, receive_window))
         .map_err(transport)?;
     move_to(io, CryptoLevel::Handshake)?;
@@ -399,6 +418,22 @@ where
     write_message(io, &encoded).await?;
     let mut handshake = handshake.add(&encoded);
 
+    let requested = if let Some(auth) = client_auth {
+        debug_assert!(!resumed, "PSK authentication forbids CertificateRequest");
+        let request = auth
+            .policy
+            .request(&backend)
+            .map_err(|error| transport((auth.on_error)(error)))?;
+        let encoded = encode(request.encoded_len(), |sink| {
+            write_certificate_request(sink, &request)
+        });
+        write_message(io, &encoded).await?;
+        handshake = handshake.add(&encoded);
+        Some((auth, request))
+    } else {
+        None
+    };
+
     // Certificate and CertificateVerify, unless the PSK authenticates.
     if !resumed {
         let offered = hello
@@ -411,7 +446,12 @@ where
                 certificate_schemes(hello.client_hello(), offered),
             )
             .map_err(|source| alert(ServerAlertError::NoCommonScheme { source }))?;
-        let encoded = encode_certificate(presented.certificates()).map_err(alert)?;
+        let encoded = encode_certificate(
+            presented.certificates(),
+            |source| ServerAlertError::CertificateEntry { source },
+            |source| ServerAlertError::Certificate { source },
+        )
+        .map_err(alert)?;
         write_message(io, &encoded).await?;
         handshake = handshake.add(&encoded);
         let content = handshake.certificate_verify_content();
@@ -437,8 +477,46 @@ where
     io.with(|view| W::one_rtt_send_key(view.into_pin(), aead, one_rtt_send))
         .map_err(transport)?;
 
-    // The client's Finished.
+    let main = if !R::QUIC && early_data {
+        crate::message::codec::read_end_of_early_data(io)
+            .await
+            .map_err(|error| match error.split_host_error() {
+                Ok(source) => alert(ServerAlertError::Message { source }),
+                Err(error) => transport(W::convert_read_error(error)),
+            })?;
+        io.with(|view| W::end_early_input(view.into_pin()))
+            .map_err(transport)?;
+        main.add(&crate::message::codec::END_OF_EARLY_DATA)
+    } else {
+        main
+    };
+
     let hash = Some(suite.hash().algorithm());
+    let main = if let Some((auth, request)) = requested {
+        let fail = |error| transport((auth.on_error)(error));
+        let message = read_message(io, limits, hash, ReceivedMessageType::Certificate).await?;
+        let verified = auth.policy.certificate(&message).map_err(fail)?;
+        let main = main.add(message.encoded());
+        if let Some(verified) = verified {
+            let message =
+                read_message(io, limits, hash, ReceivedMessageType::CertificateVerify).await?;
+            *auth.chain = verified
+                .certificate_verify(
+                    &backend,
+                    &request,
+                    &main.client_certificate_verify_content(),
+                    &message,
+                )
+                .map_err(fail)?;
+            main.add(message.encoded())
+        } else {
+            main
+        }
+    } else {
+        main
+    };
+
+    // The client's Finished.
     let received = read_message(io, limits, hash, ReceivedMessageType::Finished).await?;
     let VerifiedClientFinished {
         resumption,
@@ -455,7 +533,7 @@ where
             transport_parameters: if R::QUIC {
                 local.data().clone()
             } else {
-                Bytes::new()
+                crate::profile::RecordProfile::ticket_parameters(record_limit)
             },
             scope: resumption_scope,
             authenticated_at,
@@ -477,6 +555,7 @@ where
         resumption,
         authenticated_at,
         max_resumption_lifetime: settings.max_resumption_lifetime,
+        record_limit,
     }))
 }
 
@@ -504,6 +583,7 @@ where
         resumption,
         authenticated_at,
         max_resumption_lifetime,
+        record_limit,
     }) = issuance
     else {
         return Ok(());
@@ -554,9 +634,14 @@ where
         let Some(remaining) = remaining(clock.now()) else {
             break;
         };
-        let extensions = match R::QUIC && ticket.early_data() {
-            true => vec![NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC)],
-            false => Vec::new(),
+        let limit = if R::QUIC {
+            Some(MaxEarlyDataSize::QUIC)
+        } else {
+            record_limit
+        };
+        let extensions = match limit {
+            Some(limit) if ticket.early_data() => vec![NewSessionTicketExtension::EarlyData(limit)],
+            _ => Vec::new(),
         };
         let message = NewSessionTicket::new(
             remaining.cap(left.cap(ticket.lifetime())),
@@ -590,120 +675,6 @@ fn certificate_schemes<'a>(
             _ => None,
         })
         .unwrap_or(offered)
-}
-
-fn encode_hello_retry_request<C: TlsCrypto + Clone, T, S, R: TransportProfile>(
-    request: &RetryRequest<C, T, S, R>,
-) -> Bytes {
-    let retry = HelloRetryRequest::new(
-        ProtocolVersion::TLS_1_2,
-        *request.hello().client_hello().legacy_session_id(),
-        request.suite().suite(),
-        vec![
-            HelloRetryRequestExtension::<Bytes>::SupportedVersions(ProtocolVersion::TLS_1_3),
-            HelloRetryRequestExtension::KeyShare(request.group().algorithm()),
-        ],
-    )
-    // invariant: two short extensions fit the block.
-    .expect("a HelloRetryRequest of two extensions");
-    encode(retry.encoded_len(), |sink| {
-        write_hello_retry_request(sink, &retry);
-    })
-}
-
-fn encode_server_hello<C: TlsCrypto + Clone, T, S, R: TransportProfile>(
-    early: &ServerEarlySecret<C, T, S, R>,
-    random: HelloRandom,
-    share: &KeyShare,
-) -> Bytes {
-    let mut extensions = vec![
-        ServerHelloExtension::SupportedVersions(ProtocolVersion::TLS_1_3),
-        ServerHelloExtension::KeyShare(
-            KeyShareEntry::new(
-                early.selection().group().algorithm(),
-                Bytes::copy_from_slice(share.as_bytes()),
-            )
-            // invariant: a backend's share is the size of its group's share.
-            .expect("a key share of the group"),
-        ),
-    ];
-    if let Some(index) = early.psk_index() {
-        extensions.push(ServerHelloExtension::PreSharedKey(index));
-    }
-    let server_hello = ServerHello::new(
-        ProtocolVersion::TLS_1_2,
-        random,
-        *early.selection().hello().client_hello().legacy_session_id(),
-        early.selection().suite().suite(),
-        extensions,
-    )
-    // invariant: three short extensions fit the block, and a random equal to
-    // that of a HelloRetryRequest is a broken backend.
-    .expect("a ServerHello of three extensions");
-    encode(server_hello.encoded_len(), |sink| {
-        write_server_hello(sink, &server_hello);
-    })
-}
-
-fn encode_encrypted_extensions<R: TransportProfile>(
-    hello: &ClientHello<Bytes>,
-    resumed: bool,
-    application_protocol: Option<&ProtocolName<Bytes>>,
-    early_data: bool,
-    local: &OpaqueData<Bytes>,
-) -> Result<Bytes, InvalidExtensionBlockError> {
-    let mut extensions = Vec::new();
-    // RFC 6066 §3: the answer to a name that guided the selection, never in a
-    // resumed handshake. The selection does not say whether it used the name.
-    if !resumed && hello.server_name().is_some() {
-        extensions.push(EncryptedExtensionsExtension::ServerName);
-    }
-    if let Some(protocol) = application_protocol {
-        extensions.push(
-            EncryptedExtensionsExtension::ApplicationLayerProtocolNegotiation(protocol.clone()),
-        );
-    }
-    if early_data {
-        extensions.push(EncryptedExtensionsExtension::EarlyData);
-    }
-    if R::QUIC {
-        extensions.push(EncryptedExtensionsExtension::QuicTransportParameters(
-            local.clone(),
-        ));
-    }
-    let encrypted = EncryptedExtensions::new(extensions)?;
-    Ok(encode(encrypted.encoded_len(), |sink| {
-        write_encrypted_extensions(sink, &encrypted);
-    }))
-}
-
-fn encode_certificate<V, D, X>(certificates: &[Bytes]) -> Result<Bytes, ServerAlertError<V, D, X>> {
-    let entries = certificates
-        .iter()
-        .map(|certificate| CertificateEntry::new(certificate.clone(), Vec::new()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| ServerAlertError::CertificateEntry { source })?;
-    let certificate = Certificate::new(Bytes::new(), CertificateList::X509(entries))
-        .map_err(|source| ServerAlertError::Certificate { source })?;
-    Ok(encode(certificate.encoded_len(), |sink| {
-        write_certificate(sink, &certificate);
-    }))
-}
-
-fn encode_certificate_verify(
-    scheme: SignatureScheme,
-    signature: &Signature,
-) -> Result<Bytes, LengthOutOfRangeError> {
-    let verify = CertificateVerify::new(scheme, Bytes::copy_from_slice(signature.as_bytes()))?;
-    Ok(encode(verify.encoded_len(), |sink| {
-        write_certificate_verify(sink, &verify);
-    }))
-}
-
-fn encode(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Bytes {
-    let mut encoded = Vec::with_capacity(len);
-    write(&mut encoded);
-    Bytes::from(encoded)
 }
 
 async fn read_hello<T, W, V, D, X>(

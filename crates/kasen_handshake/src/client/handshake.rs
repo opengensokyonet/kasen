@@ -52,7 +52,10 @@ mod alerts;
 mod function;
 
 pub use alerts::ClientAlertError;
-pub use function::{RecordHandshakeCompleted, TicketReception, handshake, record_handshake};
+pub use function::{
+    RecordHandshakeCompleted, TicketReception, handshake, record_handshake,
+    record_handshake_with_auth,
+};
 
 /// The connection's side of the transport parameters, as a client's
 /// handshake asks for it.
@@ -168,6 +171,23 @@ where
 pub trait ClientConnection<C: TlsCrypto, F>:
     ClientHandshakeCapability + CryptoReceiveWindow
 {
+    /// Whether the record adapter can send early data and EndOfEarlyData.
+    fn record_early_data_enabled<'v>(view: Pin<&mut Self::ReceiverView<'v>>) -> bool
+    where
+        Self: 'v,
+    {
+        let _ = view;
+        false
+    }
+
+    /// Switch the record writer to handshake keys after sealing EndOfEarlyData.
+    fn end_early_output<'v>(view: Pin<&mut Self::ReceiverView<'v>>)
+    where
+        Self: 'v,
+    {
+        let _ = view;
+    }
+
     /// Installs the 0-RTT key and what the ticket remembers of the server,
     /// or learns that the ClientHello does not offer 0-RTT, once the
     /// ClientHello is written.

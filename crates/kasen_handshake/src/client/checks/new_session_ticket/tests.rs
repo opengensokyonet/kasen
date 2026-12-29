@@ -189,7 +189,7 @@ fn stored_ticket_copies_bytes_out_of_received_message_buffers() {
 }
 
 #[test]
-fn record_accepts_byte_limits_but_only_quic_enables_early_data() {
+fn record_uses_positive_byte_limits_and_quic_requires_the_sentinel() {
     use super::{CheckPostHandshakeMessageError, check_record_ticket};
     use crate::handshake::ProtocolViolationError;
     for size in [
@@ -209,10 +209,16 @@ fn record_accepts_byte_limits_but_only_quic_enables_early_data() {
             write_new_session_ticket(dst, &ticket)
         }));
         let checked = check_record_ticket(&message).unwrap().unwrap();
-        assert!(!checked.early_data);
+        assert_eq!(
+            checked.early_data,
+            (size.get() != 0).then_some(super::Allowance::Record(size))
+        );
         let quic = check_post_handshake_message(&message);
         if size == MaxEarlyDataSize::QUIC {
-            assert!(quic.unwrap().unwrap().early_data);
+            assert_eq!(
+                quic.unwrap().unwrap().early_data,
+                Some(super::Allowance::Quic)
+            );
         } else {
             assert!(
                 matches!(quic, Err(CheckPostHandshakeMessageError::Violation { source: ProtocolViolationError::MaxEarlyDataSize { source } }) if source.size() == size)

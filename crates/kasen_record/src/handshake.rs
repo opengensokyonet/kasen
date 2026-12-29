@@ -1,8 +1,13 @@
 //! Records are sealed at acceptance, before callbacks can change epochs.
+mod early;
+mod entry;
 mod input;
+use early::{Early, Skip};
+pub use entry::*;
+type Failure<I> = HandshakeIoError<StreamError<I>>;
 
 use crate::{
-    AlertLevel, RecordError, StreamError, TlsError, TlsStream,
+    AlertLevel, HandshakeIoError, RecordError, StreamError, TlsError, TlsStream,
     record::{self, Fragment, Protection},
     wire::{Wire, deliver},
 };
@@ -28,10 +33,11 @@ use kasen_handshake::{
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInput, CryptoLevel, CryptoOutput},
-    extension::{OpaqueData, alpn::ProtocolName},
+    extension::{OpaqueData, alpn::ProtocolName, early_data::MaxEarlyDataSize},
     handshake::{CryptoReceiveWindow, HandshakeError},
     key_log::KeyLog,
     message::LegacySessionId,
+    profile::RecordProfile,
     resumption::ResumptionScope,
     schedule::{Exporter, HandshakeTrafficSecrets, OneRttSendTrafficSecret},
     server::{
@@ -82,6 +88,8 @@ pub struct ServerRecordOptions {
 #[derive(Clone, Debug, Default)]
 struct Options {
     send_ccs: bool,
+    limit: Option<MaxEarlyDataSize>,
+    enabled: bool,
     scope: ResumptionScope,
 }
 
@@ -142,10 +150,12 @@ pub(super) struct Negotiation<B: TlsCrypto> {
     pub suite: CipherSuite,
     pub exporter: Exporter<B>,
     pub resumed: bool,
+    pub early: Option<Bytes>,
 }
 
 enum Flight {
     Client,
+    ClientEarly,
     ClientReply,
     Server,
     Exchanged,
@@ -155,6 +165,9 @@ struct Handshake<I, B: TlsCrypto + Aead> {
     scope: ResumptionScope,
     flight: Flight,
     send_ccs: bool,
+    early: Early<B>,
+    enabled: bool,
+    limit: Option<MaxEarlyDataSize>,
     input: input::Input,
     pending: Bytes,
     dirty: bool,
@@ -209,6 +222,9 @@ where
                 scope,
                 flight,
                 send_ccs: options.send_ccs,
+                early: Early::Off,
+                enabled: options.enabled,
+                limit: options.limit,
                 input: input::Input::default(),
                 pending: Bytes::new(),
                 dirty: false,
@@ -264,22 +280,34 @@ where
             exporter,
             alpn,
             resumed,
+            early: match core::mem::take(&mut self.early) {
+                Early::Accepted(bytes) => Some(bytes),
+                _ => None,
+            },
         });
     }
     async fn resolve<T, E: CallsForAlert>(
         &mut self,
-        result: Result<T, HandshakeError<E, StreamError<I>>>,
-    ) -> Result<T, HandshakeError<E, StreamError<I>>> {
+        result: Result<T, HandshakeError<E, Failure<I>>>,
+    ) -> Result<T, HandshakeError<E, Failure<I>>> {
         match result {
             Ok(value) => {
-                poll_fn(|cx| self.wire.flush(cx))
-                    .await
-                    .map_err(|source| HandshakeError::Transport { source })?;
+                poll_fn(|cx| self.wire.flush(cx)).await.map_err(|source| {
+                    HandshakeError::Transport {
+                        source: source.into(),
+                    }
+                })?;
                 Ok(value)
             }
             Err(error) => {
-                // This adapter queues only handshake and compatibility
-                // records. A sealed message already consumed its sequence
+                // Never use the early key for an alert. Before a valid
+                // ServerHello the client has no handshake key yet.
+                match core::mem::take(&mut self.early) {
+                    Early::Sending(_) => self.wire.send = None,
+                    Early::EndOutput { handshake, .. } => self.wire.send = Some(handshake),
+                    _ => {}
+                }
+                // A sealed message already consumed its sequence
                 // number. Drain that prefix before enqueuing the alert.
                 if let Some(alert) = error.alert().or_else(|| error.transport()?.alert())
                     && poll_fn(|cx| self.wire.drain(cx)).await.is_ok()
@@ -312,15 +340,13 @@ where
         if !out.has_remaining_mut() {
             return Poll::Ready(Ok(None));
         }
-        if h.dirty {
-            ready!(h.wire.flush(cx))?;
-            h.dirty = false;
-            if matches!(h.flight, Flight::Client) {
-                h.flight = Flight::ClientReply;
-            }
+        // A server can send its entire flight before consuming early
+        // data. Service both directions when the transport is full.
+        if h.dirty && h.flush_flight(cx)?.is_pending() && !matches!(h.flight, Flight::ClientEarly) {
+            return Poll::Pending;
         }
         while h.pending.is_empty() {
-            match ready!(h.wire.read(cx, h.input.fragmented()))? {
+            match ready!(h.next_fragment(cx))? {
                 Fragment::Handshake(data) => {
                     h.input.handshake(&data)?;
                     h.pending = data;
@@ -363,6 +389,9 @@ where
     {
         let h = view.get_pin_mut().get_mut();
         h.boundary()?;
+        // All accepted bytes precede EndOfEarlyData even if the server
+        // finished while the transport was backpressured.
+        ready!(h.send_early(cx))?;
         if matches!(h.flight, Flight::ClientReply) && core::mem::take(&mut h.send_ccs) {
             h.wire.output.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
         }
@@ -432,7 +461,7 @@ impl<I: Receiver + Unpin, B: TlsCrypto + Aead> ClientTransport for Handshake<I, 
 where
     I::Family: Read + Write<()> + Flush,
 {
-    type Error = StreamError<I>;
+    type Error = Failure<I>;
     fn local<'v>(_: View<'_, 'v, Self>) -> OpaqueData<Bytes>
     where
         Self: 'v,
@@ -456,7 +485,7 @@ impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T> ServerTransport<T> for Handsha
 where
     I::Family: Read + Write<()> + Flush,
 {
-    type Error = StreamError<I>;
+    type Error = Failure<I>;
     fn resumption_scope<'v>(view: View<'_, 'v, Self>) -> ResumptionScope
     where
         Self: 'v,
@@ -467,15 +496,25 @@ where
         view: View<'_, 'v, Self>,
         _: &[u8],
         _: &SelectedTarget<T>,
-        _: Option<&TicketState<T>>,
+        resumed: Option<&TicketState<T>>,
     ) -> Result<Negotiated, Self::Error>
     where
         Self: 'v,
     {
+        let h = view.get_pin_mut().get_mut();
+        let mut early_data = false;
+        if let Early::Reject(skip) = &mut h.early
+            && let Some(limit) = resumed.and_then(|state| {
+                RecordProfile::ticket_limit(&state.resumable.transport_parameters)
+            })
+        {
+            early_data = h.enabled && h.limit.is_some_and(|n| n.get() >= limit.get());
+            skip.restrict(limit);
+        }
         Ok(Negotiated {
             local: empty(),
-            early_data: false,
-            resumption_scope: view.get_pin_mut().scope.clone(),
+            early_data,
+            resumption_scope: h.scope.clone(),
         })
     }
 }
@@ -484,19 +523,19 @@ where
 // points return errors directly and cancellation drops the whole handshake.
 macro_rules! exclusive {
     () => {
-        fn closed<'v>(_: View<'_, 'v, Self>) -> Option<StreamError<I>>
+        fn closed<'v>(_: View<'_, 'v, Self>) -> Option<Failure<I>>
         where
             Self: 'v,
         {
             None
         }
-        fn poll_closing<'v>(_: View<'_, 'v, Self>, _: &mut Context<'_>) -> Poll<StreamError<I>>
+        fn poll_closing<'v>(_: View<'_, 'v, Self>, _: &mut Context<'_>) -> Poll<Failure<I>>
         where
             Self: 'v,
         {
             Poll::Pending
         }
-        fn fail<'v>(_: View<'_, 'v, Self>, _: &HandshakeError<E, StreamError<I>>)
+        fn fail<'v>(_: View<'_, 'v, Self>, _: &HandshakeError<E, Failure<I>>)
         where
             Self: 'v,
         {
@@ -508,32 +547,62 @@ where
     I::Family: Read + Write<()> + Flush,
 {
     exclusive!();
-    fn early_data<'v>(
-        _: View<'_, 'v, Self>,
-        _: Option<EarlyDataOffered>,
-    ) -> Result<(), StreamError<I>>
+    fn record_early_data_enabled<'v>(view: View<'_, 'v, Self>) -> bool
     where
         Self: 'v,
     {
+        matches!(view.get_pin_mut().early, Early::Request(_))
+    }
+    fn early_data<'v>(
+        view: View<'_, 'v, Self>,
+        offered: Option<EarlyDataOffered>,
+    ) -> Result<(), Failure<I>>
+    where
+        Self: 'v,
+    {
+        view.get_pin_mut().get_mut().offer(offered)
+    }
+    fn reject_early_data<'v>(view: View<'_, 'v, Self>) -> Result<(), Failure<I>>
+    where
+        Self: 'v,
+    {
+        let h = view.get_pin_mut().get_mut();
+        // HRR uses plaintext for the next ClientHello.
+        h.wire.send = match core::mem::take(&mut h.early) {
+            Early::EndOutput { handshake, .. } => Some(handshake),
+            _ => None,
+        };
         Ok(())
     }
-    fn reject_early_data<'v>(_: View<'_, 'v, Self>) -> Result<(), StreamError<I>>
+    fn end_early_output<'v>(view: View<'_, 'v, Self>)
     where
         Self: 'v,
     {
-        Ok(())
+        let h = view.get_pin_mut().get_mut();
+        if let Early::EndOutput { handshake, .. } = core::mem::take(&mut h.early) {
+            h.wire.send = Some(handshake);
+            h.early = Early::Accepted(Bytes::new());
+        }
     }
     fn handshake_keys<'v>(
         view: View<'_, 'v, Self>,
         hello: ServerHelloRead,
         _: usize,
-    ) -> Result<(), StreamError<I>>
+    ) -> Result<(), Failure<I>>
     where
         Self: 'v,
     {
-        view.get_pin_mut()
-            .get_mut()
-            .install(hello.aead, hello.secrets)
+        let h = view.get_pin_mut().get_mut();
+        let early = h.wire.send.take();
+        h.install(hello.aead, hello.secrets)?;
+        if let Some(early) = early {
+            let Early::Sending(pending) = core::mem::take(&mut h.early) else {
+                return Err(TlsError::from(RecordError::Boundary).into());
+            };
+            let handshake = h.wire.send.replace(early).expect("installed handshake key");
+            h.early = Early::EndOutput { handshake, pending };
+        }
+        Ok(())
     }
     fn complete<'v>(
         view: View<'_, 'v, Self>,
@@ -541,21 +610,19 @@ where
         extensions: EncryptedExtensionsRead,
         finished: ServerFinishedRead<B>,
         _: usize,
-    ) -> Result<(), StreamError<I>>
+    ) -> Result<(), Failure<I>>
     where
         Self: 'v,
     {
         let h = view.get_pin_mut().get_mut();
-        h.wire.send = Some(Protection::new(
-            &h.wire.backend,
-            aead,
-            finished.secrets.send,
-        )?);
-        h.wire.receive = Some(Protection::new(
-            &h.wire.backend,
-            aead,
-            finished.secrets.receive,
-        )?);
+        h.wire.send = Some(
+            Protection::new(&h.wire.backend, aead, finished.secrets.send)
+                .map_err(TlsError::from)?,
+        );
+        h.wire.receive = Some(
+            Protection::new(&h.wire.backend, aead, finished.secrets.receive)
+                .map_err(TlsError::from)?,
+        );
         h.finish(
             extensions.application_protocol,
             finished.exporter,
@@ -569,34 +636,82 @@ where
     I::Family: Read + Write<()> + Flush,
 {
     exclusive!();
+    fn record_early_data_limit<'v>(view: View<'_, 'v, Self>) -> Option<MaxEarlyDataSize>
+    where
+        Self: 'v,
+    {
+        view.get_pin_mut().limit
+    }
+    fn record_early_data_offered<'v>(view: View<'_, 'v, Self>)
+    where
+        Self: 'v,
+    {
+        let h = view.get_pin_mut().get_mut();
+        h.early = Early::Reject(Skip::new(h.limit));
+    }
+    fn end_early_input<'v>(view: View<'_, 'v, Self>) -> Result<(), Failure<I>>
+    where
+        Self: 'v,
+    {
+        let h = view.get_pin_mut().get_mut();
+        h.boundary()?;
+        let Early::Receiving {
+            handshake, data, ..
+        } = core::mem::take(&mut h.early)
+        else {
+            return Err(TlsError::from(RecordError::Boundary).into());
+        };
+        h.wire.receive = Some(handshake);
+        h.early = Early::Accepted(data.into());
+        Ok(())
+    }
     fn handshake_keys<'v>(
         view: View<'_, 'v, Self>,
         hello: ServerHelloWritten<T>,
         _: usize,
-    ) -> Result<(), StreamError<I>>
+    ) -> Result<(), Failure<I>>
     where
         Self: 'v,
     {
-        view.get_pin_mut()
-            .get_mut()
-            .install(hello.aead, hello.secrets)
+        let h = view.get_pin_mut().get_mut();
+        h.install(hello.aead, hello.secrets)?;
+        if let Some(secret) = hello.zero_rtt {
+            let Early::Reject(skip) = &h.early else {
+                return Err(TlsError::from(RecordError::Boundary).into());
+            };
+            let early =
+                Protection::new(&h.wire.backend, hello.aead, secret.0).map_err(TlsError::from)?;
+            let handshake = h
+                .wire
+                .receive
+                .replace(early)
+                .expect("installed handshake key");
+            h.early = Early::Receiving {
+                handshake,
+                remaining: skip.bytes,
+                empty: 32,
+                data: alloc::vec::Vec::new(),
+            };
+        }
+        Ok(())
     }
     fn one_rtt_send_key<'v>(
         view: View<'_, 'v, Self>,
         aead: AeadAlgorithm,
         secret: OneRttSendTrafficSecret,
-    ) -> Result<(), StreamError<I>>
+    ) -> Result<(), Failure<I>>
     where
         Self: 'v,
     {
         let h = view.get_pin_mut().get_mut();
-        h.wire.send = Some(Protection::new(&h.wire.backend, aead, secret.0)?);
+        h.wire.send =
+            Some(Protection::new(&h.wire.backend, aead, secret.0).map_err(TlsError::from)?);
         Ok(())
     }
     fn complete<'v>(
         view: View<'_, 'v, Self>,
         done: ServerHandshakeCompleted<B, T>,
-    ) -> Result<(), StreamError<I>>
+    ) -> Result<(), Failure<I>>
     where
         Self: 'v,
     {
@@ -608,11 +723,10 @@ where
             .as_ref()
             .expect("application sending key")
             .algorithm();
-        h.wire.receive = Some(Protection::new(
-            &h.wire.backend,
-            aead,
-            done.one_rtt_receive.0,
-        )?);
+        h.wire.receive = Some(
+            Protection::new(&h.wire.backend, aead, done.one_rtt_receive.0)
+                .map_err(TlsError::from)?,
+        );
         h.finish(
             done.selected.application_protocol,
             done.exporter,
@@ -620,98 +734,4 @@ where
         );
         Ok(())
     }
-}
-
-/// Connects to an authenticated server. The ticket store also receives
-/// NewSessionTicket messages during reads. Early data is never sent.
-/// Cancellation releases the transport and any consumed ticket.
-#[allow(clippy::type_complexity)]
-pub async fn connect<I, B, F, K, V, Z, G>(
-    io: I,
-    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, ()>,
-    options: ClientRecordOptions,
-) -> Result<
-    TlsStream<I, B, TicketReception<B, K, Z>>,
-    HandshakeError<ClientAlertError<V::Error>, StreamError<I>>,
->
-where
-    I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
-    B: TlsCrypto + Aead + Clone,
-    F: Offering<B>,
-    K: ClientTicketStore,
-    V: CertificateVerifier,
-    V::Error: CallsForAlert,
-    Z: Clock,
-    G: KeyLog,
-{
-    let id = options.session_id;
-    let limit = config.settings.limits.new_session_ticket;
-    let prepared = config
-        .offering
-        .offer(&config.backend, &config.target, &config.verifier.support())
-        .map_err(|source| HandshakeError::Alert {
-            source: ClientAlertError::Offer { source },
-        })?;
-    let mut access = Handshake::start(io, config.backend.clone(), options.common, Flight::Client);
-    let result = client::record_handshake(&mut access, config, prepared, id).await;
-    let mut h = access.receiver.into_inner();
-    let client::RecordHandshakeCompleted {
-        tickets,
-        peer_certificates: chain,
-    } = h.resolve(result).await?;
-    Ok(TlsStream::new(
-        h.wire,
-        h.negotiated.expect("completed handshake"),
-        chain,
-        tickets,
-        Some(limit),
-    ))
-}
-
-/// Accepts a TLS client, including a possible retry and PSK resumption.
-/// The server's ticket policy controls issuance after the client's Finished.
-/// Cancellation releases the transport.
-#[allow(clippy::type_complexity)]
-pub async fn accept<I, B, N, K, L, S, P, Z, G, O>(
-    io: I,
-    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, ()>,
-    options: ServerRecordOptions,
-) -> Result<
-    TlsStream<I, B, ()>,
-    HandshakeError<
-        ServerAlertError<L::Error, S::Error, <P::Key as SigningKey>::Error>,
-        StreamError<I>,
-    >,
->
-where
-    I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
-    B: TlsCrypto + Aead + Clone,
-    N: ParameterChoice<B, S::Target>,
-    K: TicketPolicy<S::Target>,
-    L: HelloLayers,
-    L::Error: CallsForAlert,
-    S: TargetSelection,
-    S::Error: CallsForAlert,
-    S::Target: Clone + PartialEq,
-    P: CertificateSelection<S::Target>,
-    Z: Clock,
-    G: KeyLog,
-    O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
-{
-    let mut access = Handshake::start(io, config.backend.clone(), options.common, Flight::Server);
-    let result = server::record_handshake(&mut access, config, |access, id| {
-        access.receiver.0.hello(id)
-    })
-    .await;
-    let mut h = access.receiver.into_inner();
-    h.resolve(result).await?;
-    Ok(TlsStream::new(
-        h.wire,
-        h.negotiated.expect("completed handshake"),
-        alloc::vec::Vec::new(),
-        (),
-        None,
-    ))
 }

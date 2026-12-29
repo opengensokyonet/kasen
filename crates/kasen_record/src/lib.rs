@@ -15,9 +15,37 @@
 //! unit options and [`nitori_io::Flush`]. Plaintext never crosses that
 //! transport after the handshake.
 //!
-//! No client certificate or early application data is sent. The server
-//! does not accept or skip 0-RTT records. Tickets advertising early data
-//! can still be used for 1-RTT. Call [`TlsStream::key_update`] before the
+//! # Early data
+//!
+//! Use [`connect_with_early_data`] and [`ClientRecordOptions::with_early_data`]
+//! only for requests safe to replay. Retain a copy if a retry is needed.
+//! The library never retries. Inspect [`TlsStream::early_data_accepted`].
+//! On servers set [`ServerRecordOptions::with_max_early_data_size`] and
+//! supply a ticket policy providing replay protection, for example
+//! [`ZeroRttOnceTicketTable`](kasen_handshake::server::ticket::ZeroRttOnceTicketTable).
+//! Even with single-use tickets the application must handle replay across
+//! deployments. Accepted bytes are buffered separately until Finished and
+//! available through [`TlsStream::take_early_data`].
+//!
+//! An early offer opens a bounded rejection window of at most 256 records
+//! and the configured byte allowance (16 KiB if unspecified), further
+//! limited by the verified ticket when available. Padding counts against
+//! this budget. A retry closes the window at the next plaintext handshake.
+//! Otherwise the first authenticated record closes it. Accepted early data
+//! permits at most 32 empty application records.
+//!
+//! # Client certificates
+//!
+//! [`connect_with_client_identity`] and [`accept_with_client_auth`] opt in to
+//! handshake-time authentication. The server's verifier checks client trust
+//! and returns the verified leaf key. Each configured side disables tickets
+//! because tickets do not bind an authenticated client identity. Check
+//! [`TlsStream::peer_certificates`] for the chain after the handshake.
+//! Post-handshake authentication is unsupported.
+//!
+//! # Limits
+//!
+//! Call [`TlsStream::key_update`] before the
 //! per-key limit (2^24 AES-GCM records or sequence exhaustion for ChaCha20).
 //! The stream fails closed on exhaustion.
 //!
@@ -38,7 +66,10 @@ mod record;
 mod stream;
 mod wire;
 
-pub use error::{RecordError, StreamError, TlsError};
-pub use handshake::{ClientRecordOptions, ServerRecordOptions, accept, connect};
+pub use error::{HandshakeIoError, RecordError, StreamError, TlsError};
+pub use handshake::{
+    ClientAuthOptions, ClientIdentityOptions, ClientRecordOptions, ServerRecordOptions, accept,
+    accept_with_client_auth, connect, connect_with_client_identity, connect_with_early_data,
+};
 pub use record::AlertLevel;
 pub use stream::{ReceiveTicket, TlsStream};

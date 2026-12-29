@@ -26,6 +26,7 @@ use crate::{
         offering::{OfferAttempt, Offering, PreparedOffer},
         ticket::ClientTicketStore,
     },
+    client_auth::{ClientAuthError, ClientIdentity},
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInputExt as _, CryptoLevel, CryptoOutputExt as _},
@@ -34,7 +35,10 @@ use crate::{
         HandshakeError, ProtocolConfiguration, ProtocolViolationError, ReturnedHandshakeError,
         RunHandshakeError,
     },
-    handshake_io::{alert, finish_handshake, transport, unless_closed},
+    handshake_io::{
+        alert, encode_certificate, encode_certificate_verify, finish_handshake, transport,
+        unless_closed,
+    },
     key_log::{KeyLog, KeyLogLabel},
     message::{
         HandshakeMessage, HandshakeType, LegacySessionId, MessageLimits, ReceivedMessageType,
@@ -133,7 +137,7 @@ where
     };
 
     let (completed, error) =
-        match complete(&mut io, config, prepared, QuicProfile, (), |_| {}).await {
+        match complete(&mut io, config, prepared, QuicProfile, (), |_| {}, None).await {
             Ok(reception) => {
                 let Err(error) = keep_tickets(&mut io, reception).await;
                 (true, error)
@@ -152,7 +156,7 @@ type Failed<V, W> = HandshakeError<ClientAlertError<V>, <W as ClientTransport>::
 /// the offer returned by [`check_configuration`] for this configuration, a
 /// session ID per RFC 8446 §4.1.2 and a resumption scope distinct from QUIC.
 /// The record layer handles alerts and delivers NewSessionTicket messages
-/// to [`TicketReception::receive`]. This handshake never sends early data.
+/// to [`TicketReception::receive`]. Early data requires explicit record adapter support.
 ///
 /// # Errors
 ///
@@ -179,10 +183,57 @@ where
     G: KeyLog,
     U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
 {
-    let mut peer_certificates = Vec::new();
-    let tickets = complete(io, config, prepared, RecordProfile, session_id, |entries| {
-        peer_certificates = entries.iter().map(|entry| entry.data().clone()).collect();
+    record_handshake_with_auth(io, config, prepared, session_id, None, |_| {
+        // Invariant: only a selected identity can fail to encode or sign.
+        unreachable!("no client identity configured")
     })
+    .await
+}
+
+/// Like [`record_handshake`], presenting the configured identity only when
+/// requested by the authenticated server. A configured identity disables
+/// PSK lookup and storage because tickets do not bind client credentials.
+///
+/// # Errors
+///
+/// Like [`record_handshake`]. The adapter maps signing and encoding failures
+/// through `on_error` and must send the corresponding fatal alert.
+#[allow(clippy::type_complexity)]
+pub async fn record_handshake_with_auth<W, B, F, K, V, Z, G, U>(
+    io: &mut impl LentAccess<Family = W>,
+    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
+    prepared: PreparedOffer<B, F::Attempt>,
+    session_id: LegacySessionId,
+    identity: Option<ClientIdentity>,
+    on_error: fn(ClientAuthError) -> <W as ClientTransport>::Error,
+) -> Result<
+    RecordHandshakeCompleted<B, K, Z>,
+    HandshakeError<ClientAlertError<V::Error>, <W as ClientTransport>::Error>,
+>
+where
+    W: ClientConnection<B, SharedClientAlertError<V>>,
+    B: TlsCrypto + Clone,
+    F: Offering<B>,
+    K: ClientTicketStore,
+    V: CertificateVerifier,
+    V::Error: CallsForAlert,
+    Z: Clock,
+    G: KeyLog,
+    U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
+{
+    let auth = identity.map(|identity| ClientAuthentication { identity, on_error });
+    let mut peer_certificates = Vec::new();
+    let tickets = complete(
+        io,
+        config,
+        prepared,
+        RecordProfile,
+        session_id,
+        |entries| {
+            peer_certificates = entries.iter().map(|entry| entry.data().clone()).collect();
+        },
+        auth,
+    )
     .await?;
     move_to(io, CryptoLevel::OneRtt)?;
     Ok(RecordHandshakeCompleted {
@@ -202,6 +253,7 @@ pub struct RecordHandshakeCompleted<B: TlsCrypto, K, Z> {
 /// A completed client handshake and the state to receive session tickets.
 pub struct TicketReception<B: TlsCrypto, K, Z> {
     tickets: K,
+    store_tickets: bool,
     clock: Z,
     target: ServerTarget,
     limits: MessageLimits,
@@ -224,11 +276,18 @@ impl<B: TlsCrypto, K: ClientTicketStore, Z: Clock> TicketReception<B, K, Z> {
     }
 
     fn store(&self, checked: Option<CheckedNewSessionTicket>) {
-        if let Some(ticket) = checked {
+        if self.store_tickets
+            && let Some(ticket) = checked
+        {
             let ticket = ticket.stored_ticket(&self.resumption, &self.origin, self.clock.now());
             self.tickets.store(&self.target, &self.scope, ticket);
         }
     }
+}
+
+struct ClientAuthentication<E> {
+    identity: ClientIdentity,
+    on_error: fn(ClientAuthError) -> E,
 }
 
 /// Runs the handshake until it is complete.
@@ -240,6 +299,7 @@ async fn complete<W, B, F, K, V, Z, G, U, P: TransportProfile>(
     profile: P,
     session_id: P::SessionId,
     keep_chain: impl FnOnce(&[CertificateEntry<Bytes>]),
+    client_auth: Option<ClientAuthentication<<W as ClientTransport>::Error>>,
 ) -> Result<TicketReception<B, K, Z>, Failed<V::Error, W>>
 where
     W: ClientConnection<B, SharedClientAlertError<V>>,
@@ -274,7 +334,12 @@ where
     if let Some(source) = io.with(|view| W::closed(view.into_pin())) {
         return Err(transport(source));
     }
-    let ticket = tickets.take(&target, &scope);
+    let store_tickets = client_auth.is_none();
+    let ticket = if store_tickets {
+        tickets.take(&target, &scope)
+    } else {
+        None
+    };
     let input = ClientHelloInput {
         target,
         offer,
@@ -286,7 +351,8 @@ where
         },
         application_protocols,
         ticket,
-        early_data: settings.early_data,
+        early_data: settings.early_data
+            && (P::QUIC || io.with(|view| W::record_early_data_enabled(view.into_pin()))),
     };
     let ClientHelloToSend {
         encoded,
@@ -388,6 +454,7 @@ where
 
     // The server's Certificate and CertificateVerify, unless the PSK
     // authenticates it.
+    let mut selected = None;
     let (authenticated, identity, resumed_authenticated_at, certificate_requested) =
         match authentication {
             ServerAuthentication::Certificate(awaiting) => {
@@ -405,6 +472,11 @@ where
                     let requested = awaiting
                         .certificate_request(&message)
                         .map_err(|source| alert(source.into()))?;
+                    if let Some(auth) = client_auth
+                        && let Some(scheme) = auth.identity.select(requested.request())
+                    {
+                        selected = Some((auth, scheme));
+                    }
                     let message =
                         read_message(io, limits, Some(hash), &[ReceivedMessageType::Certificate])
                             .await?;
@@ -484,14 +556,37 @@ where
         identity: key.clone(),
         authenticated_at: resumed_authenticated_at.unwrap_or_else(|| clock.now()),
     };
+    if !P::QUIC && early_data == EarlyDataOutcome::Accepted {
+        let end = crate::message::codec::END_OF_EARLY_DATA;
+        write_message(io, &end).await?;
+        main = main.add(&end);
+        io.with(|view| W::end_early_output(view.into_pin()));
+    }
     let finished = ServerFinishedRead {
         secrets,
         exporter: main.exporter(),
         identity,
     };
 
-    // The client's Certificate, which is empty, and Finished.
-    if certificate_requested {
+    // Only disclose the client identity after authenticating the server's Finished.
+    if let Some((auth, scheme)) = selected {
+        let fail = |error| transport((auth.on_error)(error));
+        let encoded = encode_certificate(
+            auth.identity.certificates(),
+            |source| ClientAuthError::Entry { source },
+            |source| ClientAuthError::Chain { source },
+        )
+        .map_err(fail)?;
+        write_message(io, &encoded).await?;
+        main = main.add(&encoded);
+        let content = main.client_certificate_verify_content();
+        let signature =
+            unless_closed!(io, W, auth.identity.sign(scheme, &content)).map_err(fail)?;
+        let encoded = encode_certificate_verify(scheme, &signature)
+            .map_err(|source| fail(ClientAuthError::SignatureLength { source }))?;
+        write_message(io, &encoded).await?;
+        main = main.add(&encoded);
+    } else if certificate_requested {
         let encoded = encode_empty_certificate();
         write_message(io, &encoded).await?;
         main = main.add(&encoded);
@@ -510,6 +605,7 @@ where
         .map_err(transport)?;
     Ok(TicketReception {
         tickets,
+        store_tickets,
         clock,
         target,
         limits,

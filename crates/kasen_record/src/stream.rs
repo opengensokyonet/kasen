@@ -115,6 +115,7 @@ pub struct TlsStream<I, B: TlsCrypto + Aead, T = ()> {
     alpn: Option<Bytes>,
     suite: CipherSuite,
     resumed: bool,
+    early: Option<Bytes>,
     certificates: Vec<Bytes>,
 }
 
@@ -137,6 +138,7 @@ where
             alpn: info.alpn.map(|name| name.name().clone()),
             suite: info.suite,
             resumed: info.resumed,
+            early: info.early,
             certificates,
             state: State::Open {
                 wire,
@@ -166,6 +168,24 @@ where
     pub fn resumed(&self) -> bool {
         self.resumed
     }
+    /// Whether the endpoints negotiated 0-RTT. A false result leaves
+    /// any retry decision to the application.
+    pub fn early_data_accepted(&self) -> bool {
+        self.early.is_some()
+    }
+
+    /// Accepted application bytes on the server, separate from 1-RTT
+    /// reads. Empty on clients and after [`Self::take_early_data`].
+    /// Treat early requests as replayable even after Finished.
+    pub fn early_data(&self) -> &[u8] {
+        self.early.as_deref().unwrap_or_default()
+    }
+
+    /// Move the buffered early request out of the stream exactly once.
+    pub fn take_early_data(&mut self) -> Bytes {
+        self.early.as_mut().map(core::mem::take).unwrap_or_default()
+    }
+
     /// DER certificates presented in this handshake, leaf first. Empty
     /// when the peer sent no chain, including during PSK resumption.
     pub fn peer_certificates(&self) -> &[Bytes] {

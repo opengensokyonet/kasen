@@ -16,6 +16,7 @@ extern crate std;
 pub mod alert;
 pub mod cipher_suite;
 pub mod client;
+pub mod client_auth;
 pub mod clock;
 pub mod code_point;
 pub mod crypto;

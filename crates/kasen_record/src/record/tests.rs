@@ -215,3 +215,30 @@ fn fatal_alerts_take_precedence_over_fragment_order() {
         ));
     }
 }
+
+#[test]
+fn failed_trials_do_not_advance_the_handshake_sequence() {
+    for algorithm in [
+        AeadAlgorithm::Aes128Gcm,
+        AeadAlgorithm::Aes256Gcm,
+        AeadAlgorithm::ChaCha20Poly1305,
+    ] {
+        let mut send = keys(algorithm);
+        let mut receive = keys(algorithm);
+        let mut packet = Vec::new();
+        encode(&mut packet, Some(&mut send), HANDSHAKE, b"handshake", 0).unwrap();
+        let mut invalid = packet.clone();
+        invalid[5] ^= 1;
+        for _ in 0..2 {
+            assert!(matches!(
+                decode(invalid.clone(), Some(&mut receive)),
+                Err(Error::Open { .. })
+            ));
+            assert_eq!(receive.sequence, 0);
+        }
+        assert!(
+            matches!(decode(packet,Some(&mut receive)),Ok(Fragment::Handshake(data)) if data == b"handshake"[..])
+        );
+        assert_eq!(receive.sequence, 1);
+    }
+}

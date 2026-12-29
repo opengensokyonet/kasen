@@ -23,22 +23,26 @@ use std::{
     sync::Arc,
 };
 
-fn provider() -> Arc<CryptoProvider> {
+pub(super) fn provider() -> Arc<CryptoProvider> {
     let mut provider = default_provider();
     provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1];
     Arc::new(provider)
 }
 
 fn client() -> Arc<ClientConfig> {
+    Arc::new(client_config(provider()))
+}
+
+pub(super) fn client_config(provider: Arc<CryptoProvider>) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(pki::root())).unwrap();
-    let mut config = ClientConfig::builder_with_provider(provider())
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![H2.to_vec(), H1.to_vec()];
-    Arc::new(config)
+    config
 }
 
 pub(super) fn server(provider: Arc<CryptoProvider>) -> ServerConfig {
@@ -56,7 +60,7 @@ pub(super) fn server(provider: Arc<CryptoProvider>) -> ServerConfig {
 }
 
 pub(super) struct Peer {
-    tls: Connection,
+    pub(super) tls: Connection,
     io: Io,
 }
 
@@ -108,7 +112,7 @@ impl Peer {
     }
 }
 
-fn exchange(
+pub(super) fn exchange(
     mut stream: Stream<impl kasen_record::ReceiveTicket>,
     mut peer: Peer,
     sent: &super::wire::Trace,

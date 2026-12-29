@@ -6,7 +6,7 @@ use crate::{
     cipher_suite::CipherSuite,
     client::ticket::StoredTicket,
     crypto::TlsCrypto,
-    extension::alpn::ProtocolName,
+    extension::{alpn::ProtocolName, early_data::MaxEarlyDataSize},
     handshake::{MaxEarlyDataSizeError, ProtocolViolationError},
     message::{
         HandshakeMessage, HandshakeType,
@@ -61,7 +61,23 @@ impl CheckPostHandshakeMessageError {
 /// A NewSessionTicket a client may keep.
 pub struct CheckedNewSessionTicket {
     ticket: NewSessionTicket<Bytes>,
-    early_data: bool,
+    early_data: Option<Allowance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Allowance {
+    Quic,
+    Record(MaxEarlyDataSize),
+}
+
+fn advertised(ticket: &NewSessionTicket<Bytes>) -> Option<MaxEarlyDataSize> {
+    ticket
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension {
+            NewSessionTicketExtension::EarlyData(size) => Some(*size),
+            NewSessionTicketExtension::Unknown(_) => None,
+        })
 }
 
 /// What a stored ticket keeps of the connection it came from.
@@ -107,27 +123,21 @@ pub fn check_post_handshake_message(
             .context(ViolationSnafu);
     }
     let ticket = read_new_session_ticket(&mut message.encoded().clone()).context(ReadSnafu)?;
-    let early_data = match ticket
-        .extensions()
-        .iter()
-        .find_map(|extension| match extension {
-            NewSessionTicketExtension::EarlyData(size) => Some(*size),
-            NewSessionTicketExtension::Unknown(_) => None,
-        }) {
+    let early_data = match advertised(&ticket) {
         Some(size) => {
             MaxEarlyDataSizeError::check(size)
                 .map_err(ProtocolViolationError::from)
                 .context(ViolationSnafu)?;
-            true
+            Some(Allowance::Quic)
         }
-        None => false,
+        None => None,
     };
     Ok(keep_ticket(ticket, early_data))
 }
 
 /// Checks a NewSessionTicket received over the TLS record layer. Any byte
-/// limit in `early_data` is valid (RFC 8446 §4.6.1). Tickets are kept for
-/// 1-RTT resumption only, so no byte limit authorizes sending early data.
+/// limit in `early_data` is valid (RFC 8446 §4.6.1). Zero permits
+/// only 1-RTT resumption.
 /// The discard rules are the same as for [`check_post_handshake_message`].
 ///
 /// # Errors
@@ -137,12 +147,15 @@ pub fn check_record_ticket(
     message: &HandshakeMessage,
 ) -> Result<Option<CheckedNewSessionTicket>, ReadNewSessionTicketError> {
     let ticket = read_new_session_ticket(&mut message.encoded().clone())?;
-    Ok(keep_ticket(ticket, false))
+    let early_data = advertised(&ticket)
+        .filter(|n| n.get() != 0)
+        .map(Allowance::Record);
+    Ok(keep_ticket(ticket, early_data))
 }
 
 fn keep_ticket(
     ticket: NewSessionTicket<Bytes>,
-    early_data: bool,
+    early_data: Option<Allowance>,
 ) -> Option<CheckedNewSessionTicket> {
     if ticket.ticket_lifetime().seconds() == 0 || ticket.ticket().len() > MAX_TICKET_LEN {
         return None;
@@ -167,12 +180,19 @@ impl CheckedNewSessionTicket {
             ticket_age_add: received.ticket_age_add(),
             lifetime: received.ticket_lifetime(),
             received_at,
-            early_data: self.early_data,
+            early_data: self.early_data.is_some(),
             application_protocol: origin
                 .application_protocol
                 .as_ref()
                 .map(|protocol| owned_protocol(protocol.name())),
-            transport_parameters: Bytes::copy_from_slice(&origin.transport_parameters),
+            transport_parameters: match self.early_data {
+                Some(Allowance::Record(limit)) => {
+                    crate::profile::RecordProfile::ticket_parameters(Some(limit))
+                }
+                Some(Allowance::Quic) | None => {
+                    Bytes::copy_from_slice(&origin.transport_parameters)
+                }
+            },
             identity: origin.identity.clone(),
             authenticated_at: origin.authenticated_at,
         }

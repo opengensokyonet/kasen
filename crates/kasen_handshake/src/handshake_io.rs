@@ -2,6 +2,53 @@
 
 use crate::handshake::{HandshakeError, RunHandshakeError};
 
+use crate::{
+    message::{
+        certificate::{
+            Certificate, CertificateEntry, CertificateList, InvalidCertificateEntryError,
+            InvalidCertificateError, codec::write_certificate,
+        },
+        certificate_verify::{CertificateVerify, codec::write_certificate_verify},
+    },
+    vector::LengthOutOfRangeError,
+};
+use alloc::vec::Vec;
+use bytes::Bytes;
+use nitori_crypto::{Signature, SignatureScheme};
+
+pub(crate) fn encode_certificate<E>(
+    certificates: &[Bytes],
+    entry: impl FnOnce(InvalidCertificateEntryError) -> E,
+    chain: impl FnOnce(InvalidCertificateError) -> E,
+) -> Result<Bytes, E> {
+    let entries = certificates
+        .iter()
+        .map(|certificate| CertificateEntry::new(certificate.clone(), Vec::new()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(entry)?;
+    let certificate =
+        Certificate::new(Bytes::new(), CertificateList::X509(entries)).map_err(chain)?;
+    Ok(encode(certificate.encoded_len(), |sink| {
+        write_certificate(sink, &certificate);
+    }))
+}
+
+pub(crate) fn encode_certificate_verify(
+    scheme: SignatureScheme,
+    signature: &Signature,
+) -> Result<Bytes, LengthOutOfRangeError> {
+    let verify = CertificateVerify::new(scheme, Bytes::copy_from_slice(signature.as_bytes()))?;
+    Ok(encode(verify.encoded_len(), |sink| {
+        write_certificate_verify(sink, &verify);
+    }))
+}
+
+pub(crate) fn encode(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Bytes {
+    let mut encoded = Vec::with_capacity(len);
+    write(&mut encoded);
+    Bytes::from(encoded)
+}
+
 pub(crate) fn alert<F, E>(source: F) -> HandshakeError<F, E> {
     HandshakeError::Alert { source }
 }

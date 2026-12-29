@@ -397,3 +397,20 @@ fn structured_extensions_are_the_allowed_ones_with_a_structure() {
         ],
     );
 }
+
+#[test]
+fn end_of_early_data_has_a_record_only_empty_body() {
+    use super::codec::{END_OF_EARLY_DATA, ReadEndOfEarlyDataHostExt as _};
+    let mut wire = [5, 0, 0, 0, 20].as_slice();
+    wire.sync_read_end_of_early_data_unpin().unwrap();
+    assert_eq!(wire, &[20]);
+    assert_eq!(END_OF_EARLY_DATA, [5, 0, 0, 0]);
+    for bytes in [[5, 0, 0, 1, 1], [20, 0, 0, 0, 2]] {
+        let mut wire = bytes.as_slice();
+        let error = wire.sync_read_end_of_early_data_unpin().unwrap_err();
+        assert!(
+            matches!(error,ReadHandshakeMessageError::Unexpected {source} if source.message_type().get() == bytes[0])
+        );
+        assert_eq!(wire, &bytes[4..]);
+    }
+}

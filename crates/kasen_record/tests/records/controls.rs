@@ -480,3 +480,20 @@ fn warnings_and_empty_data_do_not_replenish_the_key_update_budget() {
         RecordError::KeyUpdateLimit
     ));
 }
+
+#[test]
+fn unsolicited_authentication_and_end_of_early_data_after_finished_are_fatal() {
+    use kasen_handshake::message::{HandshakeType, key_update::PostHandshakeError};
+    for kind in [
+        HandshakeType::CERTIFICATE_REQUEST,
+        HandshakeType::END_OF_EARLY_DATA,
+    ] {
+        let mut connection = Connected::new();
+        connection.peer.send(&[22, kind.get(), 0, 0, 0]);
+        assert!(matches!(
+            connection.reject(Alert::UNEXPECTED_MESSAGE),
+            RecordError::PostHandshake { source: PostHandshakeError::Unexpected { kind: received } }
+                if received == kind
+        ));
+    }
+}

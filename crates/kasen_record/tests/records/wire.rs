@@ -22,6 +22,8 @@ struct Pipe {
     bytes: Vec<u8>,
     consumed: usize,
     reader: Option<Waker>,
+    writer: Option<Waker>,
+    capacity: Option<usize>,
     reads: usize,
     eof: bool,
     pause_at: Option<usize>,
@@ -31,6 +33,10 @@ struct Pipe {
 pub struct Trace(Rc<RefCell<Pipe>>);
 
 impl Trace {
+    pub fn set_capacity(&self, capacity: usize) {
+        self.0.borrow_mut().capacity = Some(capacity);
+    }
+
     pub fn edit(&self, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut pipe = self.0.borrow_mut();
         let offset = pipe.consumed;
@@ -126,6 +132,11 @@ impl Read for Io {
         dst.put_slice(&unread[..n]);
         pipe.consumed += n;
         pipe.reads += 1;
+        let wake = pipe.writer.take();
+        drop(pipe);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
         Poll::Ready(Ok(Some(ReadSegment {
             count: NonZeroUsize::new(n).unwrap(),
             metadata: (),
@@ -147,8 +158,18 @@ impl Write<()> for Io {
         Self: 'v,
     {
         let io = host.get_pin_mut().get_mut();
+        let waker = cx.waker().clone();
         let mut pipe = io.output.0.borrow_mut();
         let mut n = src.chunk().len().min(io.chunk);
+        if let Some(capacity) = pipe.capacity {
+            n = n.min(capacity.saturating_sub(pipe.bytes.len() - pipe.consumed));
+            if n == 0 {
+                let old = pipe.writer.replace(waker);
+                drop(pipe);
+                drop(old);
+                return Poll::Pending;
+            }
+        }
         if let Some(stop) = pipe.pause_at {
             if pipe.bytes.len() == stop {
                 pipe.pause_at = None;

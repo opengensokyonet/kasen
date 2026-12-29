@@ -230,3 +230,39 @@ impl RecordError {
         }
     }
 }
+
+/// Additional failures of handshakes with a client identity or early output.
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum HandshakeIoError<E> {
+    /// An underlying TLS stream failure.
+    #[snafu(transparent)]
+    Stream {
+        /// Stream error.
+        source: E,
+    },
+    /// The complete early application request must fit in the ticket.
+    #[snafu(display("early request of {len} bytes exceeds ticket limit {}", limit.get()))]
+    EarlyDataLimit {
+        /// Requested application bytes.
+        len: usize,
+        /// Ticket allowance.
+        limit: kasen_handshake::extension::early_data::MaxEarlyDataSize,
+    },
+    /// Handshake-time authentication of the client failed.
+    #[snafu(display("client authentication failed"))]
+    ClientAuth {
+        /// Certificate or proof failure.
+        source: kasen_handshake::client_auth::ClientAuthError,
+    },
+}
+impl<R, W, F> HandshakeIoError<TlsError<R, W, F>> {
+    /// Alert to send for this local failure.
+    pub fn alert(&self) -> Option<Alert> {
+        match self {
+            Self::Stream { source } => source.alert(),
+            Self::EarlyDataLimit { .. } => None,
+            Self::ClientAuth { source } => Some(source.alert()),
+        }
+    }
+}

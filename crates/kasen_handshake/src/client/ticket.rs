@@ -49,7 +49,8 @@ pub struct StoredTicket {
     /// The application protocol of the connection the ticket came from.
     pub application_protocol: Option<ProtocolName<Bytes>>,
     /// The server's transport parameters of that connection, which 0-RTT
-    /// remembers (RFC 9000 §7.4.1).
+    /// remembers (RFC 9000 §7.4.1). For record tickets this is the local
+    /// state read by [`crate::profile::RecordProfile::ticket_limit`].
     pub transport_parameters: Bytes,
     /// The public key the server authenticated with on that connection,
     /// which a connection resumed with the ticket keeps as the server's

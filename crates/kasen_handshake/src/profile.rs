@@ -42,3 +42,26 @@ impl TransportProfile for RecordProfile {
         id
     }
 }
+
+impl RecordProfile {
+    /// Transport state bound to a record ticket. This is local metadata,
+    /// never a TLS extension in either hello. Empty means 1-RTT only.
+    pub fn ticket_parameters(
+        limit: Option<crate::extension::early_data::MaxEarlyDataSize>,
+    ) -> bytes::Bytes {
+        limit
+            .filter(|n| n.get() != 0)
+            .map_or_else(bytes::Bytes::new, |n| {
+                bytes::Bytes::copy_from_slice(&n.get().to_be_bytes())
+            })
+    }
+
+    /// Read a nonzero byte allowance from a record ticket's transport
+    /// state. Absent, zero and malformed values never authorize 0-RTT.
+    pub fn ticket_limit(
+        parameters: &[u8],
+    ) -> Option<crate::extension::early_data::MaxEarlyDataSize> {
+        let size = u32::from_be_bytes(parameters.try_into().ok()?);
+        (size != 0).then_some(crate::extension::early_data::MaxEarlyDataSize::new(size))
+    }
+}

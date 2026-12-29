@@ -213,8 +213,14 @@ pub fn decode<B: TlsCrypto + Aead>(
         let Some((text, tag)) = body.split_last_chunk_mut::<TAG>() else {
             return Err(Error::MissingTag);
         };
+        // Only an authenticated record belongs to this epoch. A rejected
+        // early record must leave the first handshake nonce available.
+        let sequence = keys.sequence;
         let nonce = keys.nonce()?;
-        keys.key.open_in_place(&nonce, header, text, tag)?;
+        if let Err(error) = keys.key.open_in_place(&nonce, header, text, tag) {
+            keys.sequence = sequence;
+            return Err(error.into());
+        }
         bound(text.len(), MAX + 1)?;
         let end = text.iter().rposition(|b| *b != 0).ok_or(Error::Padding)?;
         kind = text[end];

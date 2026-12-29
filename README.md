@@ -11,7 +11,7 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | Package | What it is | `no_std` |
 | --- | --- | --- |
 | [`crates/kasen_handshake`](crates/kasen_handshake/README.md) | The TLS 1.3 handshake for QUIC and record streams. | yes |
-| [`crates/kasen_record`](crates/kasen_record/src/lib.rs) | TLS 1.3 records over `nitori_io`, with 1-RTT resumption, key updates and half-close. | yes |
+| [`crates/kasen_record`](crates/kasen_record/src/lib.rs) | TLS 1.3 records over `nitori_io`, with PSK resumption, opt-in 0-RTT and mTLS, key updates and half-close. | yes |
 | [`crates/kasen_platform_verifier`](crates/kasen_platform_verifier/src/lib.rs) | TLS server certificate verification with system trust on Linux, Windows and macOS. | no |
 
 ## Specifications
@@ -22,9 +22,9 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) Certificate Transparency | Implemented | `kasen_handshake` | The `signed_certificate_timestamp` extension and the checking of embedded SCTs; no log client. |
 | [RFC 7250](https://www.rfc-editor.org/rfc/rfc7250) Raw Public Keys in TLS | Implemented | `kasen_handshake` | |
 | [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301) TLS Application-Layer Protocol Negotiation Extension | Implemented | `kasen_handshake` | |
-| [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) TLS 1.3 records | In progress | `kasen_record`, `kasen_handshake` | Full and resumed 1-RTT handshakes with server authentication. No early data or client certificate authentication on record streams. |
+| [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) TLS 1.3 records | In progress | `kasen_record`, `kasen_handshake` | Full and resumed handshakes, byte-limited 0-RTT, optional or required handshake-time client certificates. |
 | [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001) Using TLS to Secure QUIC | Implemented | `kasen_handshake` | The TLS side: handshake messages in CRYPTO streams and the secrets handed to packet protection; packet protection itself is not in this repository. |
-| [RFC 9846](https://www.rfc-editor.org/rfc/rfc9846) The Transport Layer Security (TLS) Protocol Version 1.3 | In progress | `kasen_handshake` | Handshake messages, key schedule, PSK resumption and 0-RTT, and the server and client handshakes; no client authentication with certificates. |
+| [RFC 9846](https://www.rfc-editor.org/rfc/rfc9846) The Transport Layer Security (TLS) Protocol Version 1.3 | In progress | `kasen_handshake` | Handshake messages, key schedule, PSK resumption and 0-RTT, and the server and client handshakes. Client certificate authentication is available over records. |
 | [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849) TLS Encrypted Client Hello | In progress | `kasen_handshake` | The `encrypted_client_hello` extension, the `ech_required` alert and a server interface for layers opened outside the handshake; the handshakes do not open encrypted ClientHello layers themselves. |
 
 ## Development
@@ -43,7 +43,7 @@ It checks that the Git dependencies are locked at the sources `Cargo.toml` decla
 
 For local development, an ignored `.cargo/config.toml` may patch `snafu`, `snafu-derive` and the nitori packages to local checkouts under `[patch."https://github.com/opengensokyonet/snafu"]` and `[patch."https://github.com/opengensokyonet/nitori"]`. Keep that configuration and the resulting path-source lockfile changes out of commits; the committed lockfile records the public Git sources.
 
-The record tests exercise both roles against rustls in memory. With Python 3 and an OpenSSL build supporting TLS 1.3, run the optional in-memory OpenSSL tests with `cargo test -p kasen_record --test records openssl -- --ignored`.
+The record tests exercise both roles against rustls in memory. The OpenSSL early data tests also require `cc`, OpenSSL headers and the `ssl` and `crypto` libraries. With Python 3 and an OpenSSL build supporting TLS 1.3, run the optional in-memory OpenSSL tests with `cargo test -p kasen_record --test records openssl -- --ignored`.
 
 ## Fuzzing
 

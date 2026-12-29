@@ -360,7 +360,8 @@ impl MessageLimits {
     /// sends no handshake messages.
     ///
     /// At Handshake that is the client's Finished alone, of the longest hash:
-    /// the server's handshake asks for no client certificate.
+    /// QUIC asks for no client certificate. Record adapters supporting client
+    /// authentication also receive Certificate and CertificateVerify.
     pub const fn server_receive_window(&self, level: CryptoLevel) -> usize {
         match level {
             CryptoLevel::Initial => HEADER_LEN + self.client_hello.0 as usize,
@@ -537,6 +538,35 @@ pub mod codec {
     /// The capacity a message starts with: a header alone reserves no more,
     /// whatever length it states.
     const INITIAL_CAPACITY: usize = 4096;
+
+    /// Complete TLS record EndOfEarlyData (RFC 8446 §4.5). This type is
+    /// deliberately absent from the general QUIC receive vocabulary.
+    pub const END_OF_EARLY_DATA: [u8; 4] = [HandshakeType::END_OF_EARLY_DATA.get(), 0, 0, 0];
+
+    /// Read only the fixed header. Reject any other message or nonempty
+    /// body before allocating or waiting for it.
+    ///
+    /// # Panics
+    ///
+    /// The synchronous entry point requires always-ready reads. A pending
+    /// read panics and consumed bytes stay consumed.
+    #[call(sync)]
+    pub async fn read_end_of_early_data<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
+        io: &mut A,
+    ) -> Result<(), ReadHandshakeMessageError<F::Error>> {
+        let header = io
+            .read_array::<4>()
+            .await
+            .context(read_handshake_message_error::HeaderSnafu)?
+            .value;
+        if header != END_OF_EARLY_DATA {
+            return Err(UnexpectedMessageError {
+                message_type: HandshakeType(header[0]),
+            }
+            .into());
+        }
+        Ok(())
+    }
 
     /// [`read_handshake_message`] for a place of a handshake that receives
     /// only the types in `expected`: a message of another type fails with

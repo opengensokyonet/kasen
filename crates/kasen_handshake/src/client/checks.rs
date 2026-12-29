@@ -272,7 +272,7 @@ fn check_extensions(
 /// };
 ///
 /// fn unchecked(ticket: NewSessionTicket<bytes::Bytes>) -> CheckedNewSessionTicket {
-///     CheckedNewSessionTicket { ticket, early_data: true }
+///     CheckedNewSessionTicket { ticket, early_data: None }
 /// }
 /// ```
 ///
