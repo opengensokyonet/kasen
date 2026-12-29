@@ -630,44 +630,97 @@ fn admit_early_data_does_not_spend_a_replaced_entry_with_the_same_key() {
 
 #[test]
 fn concurrent_open_waits_for_same_ticket_target_clone_without_missing() {
-    use std::sync::{Barrier, mpsc};
+    use core::hash::BuildHasher;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     struct BlockingTarget {
-        entered: Option<Arc<Barrier>>,
-        release: Option<Arc<Barrier>>,
+        block_first: Arc<AtomicBool>,
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
         id: u8,
     }
     impl Clone for BlockingTarget {
         fn clone(&self) -> Self {
-            if let Some(entered) = &self.entered {
-                entered.wait();
-            }
-            if let Some(release) = &self.release {
-                release.wait();
+            if self.block_first.swap(false, Ordering::AcqRel) {
+                let _ = self.entered.send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
             }
             Self {
-                entered: None,
-                release: None,
+                block_first: Arc::clone(&self.block_first),
+                entered: self.entered.clone(),
+                release: Arc::clone(&self.release),
                 id: self.id,
             }
         }
     }
 
+    #[derive(Clone)]
+    struct NotifyingHasher {
+        inner: RandomState,
+        notify_lookup: Arc<AtomicBool>,
+        looked_up: mpsc::Sender<()>,
+    }
+    impl BuildHasher for NotifyingHasher {
+        type Hasher = <RandomState as BuildHasher>::Hasher;
+        fn build_hasher(&self) -> Self::Hasher {
+            if self.notify_lookup.swap(false, Ordering::AcqRel) {
+                let _ = self.looked_up.send(());
+            }
+            self.inner.build_hasher()
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
     let clk = clock();
+    let block_first = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let notify_lookup = Arc::new(AtomicBool::new(false));
+    let (looked_up_tx, looked_up_rx) = mpsc::channel();
+
     type ConcurrentTable = ZeroRttOnceTicketTable<
         BlockingTarget,
         AwsLcBackend,
         Arc<TestClock>,
         MutexSynchronization,
-        RandomState,
+        NotifyingHasher,
     >;
-    let table = ConcurrentTable::new(AwsLcBackend, clk.clone(), 1, TicketLifetime::MAX, true, 2);
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let table: ConcurrentTable = ZeroRttOnceTicketTable {
+        entries: <MutexSynchronization as nitori_sync::Synchronization>::share(
+            super::TableEntries {
+                map: hashbrown::HashMap::with_hasher(NotifyingHasher {
+                    inner: RandomState::new(),
+                    notify_lookup: Arc::clone(&notify_lookup),
+                    looked_up: looked_up_tx,
+                }),
+                by_sequence: alloc::collections::BTreeMap::new(),
+                by_expiry: alloc::collections::BTreeSet::new(),
+                by_authentication: alloc::collections::BTreeSet::new(),
+                next_sequence: 0,
+            },
+        ),
+        random: AwsLcBackend,
+        clock: clk.clone(),
+        settings: super::TableSettings {
+            tickets_per_connection: 1,
+            lifetime: TicketLifetime::MAX,
+            early_data: true,
+            capacity: 2,
+            full_policy: TableFullPolicy::Skip,
+            max_resumption_lifetime: None,
+        },
+    };
+
     let session = Resumable {
         target: BlockingTarget {
-            entered: None,
-            release: None,
+            block_first: Arc::clone(&block_first),
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
             id: 7,
         },
         suite: CipherSuite::TLS_AES_128_GCM_SHA256,
@@ -678,14 +731,8 @@ fn concurrent_open_waits_for_same_ticket_target_clone_without_missing() {
     };
     let slot = now(table.issuing(&session).next()).unwrap();
     let ticket = now(slot.seal(psk(1), &TicketNonce::new([0]).unwrap(), 0, no_limit())).unwrap();
-    let key: [u8; super::TICKET_LEN] = ticket.ticket().as_ref().try_into().unwrap();
-    // Arm the stored target so only the first clone blocks on the barriers.
-    table.entries.with(|entries| {
-        entries.map.get(&key).unwrap().target.with(|t| {
-            t.entered = Some(Arc::clone(&entered));
-            t.release = Some(Arc::clone(&release));
-        });
-    });
+    // Arm the stored target so only h1's clone blocks.
+    block_first.store(true, Ordering::Release);
 
     let offer1 = OfferedPsks::new(
         vec![PskIdentity::new(ticket.ticket().clone(), 0).unwrap()],
@@ -701,24 +748,31 @@ fn concurrent_open_waits_for_same_ticket_target_clone_without_missing() {
         let opened = now(t1.open(&offer1)).expect("first thread opens ticket");
         opened.opened.state().resumable.target.id
     });
-    // Wait until thread 1 is inside `target.clone()` (outside table borrow).
-    entered.wait();
-    // Disarm subsequent clones on the stored target only happens after h1 releases;
-    // start thread 2 now so it contends on the same ticket while h1 is cloning.
+    // Wait until h1 is inside `target.clone()` (outside table borrow).
+    entered_rx
+        .recv_timeout(timeout)
+        .expect("h1 enters target.clone()");
+
+    // Arm the hasher notification and spawn h2 while h1 holds the target slot.
+    notify_lookup.store(true, Ordering::Release);
     let h2 = std::thread::spawn(move || {
-        let opened = now(t2.open(&offer2)).expect("second thread must wait and still open ticket");
-        let id = opened.opened.state().resumable.target.id;
-        done_tx.send(id).unwrap();
+        let id = now(t2.open(&offer2)).map(|o| o.opened.state().resumable.target.id);
+        let _ = done_tx.send(id);
     });
-    // While h1 holds the target slot, the table itself remains queryable.
+    looked_up_rx
+        .recv_timeout(timeout)
+        .expect("h2 performs map lookup while h1 is cloning");
+    // Acquiring the table lock here establishes happens-before after h2 released
+    // the table borrow and confirms the table remains unblocked while h1 clones.
     assert_eq!(table.len(), 1);
-    // Let h1 complete its clone; h2 will now acquire the target and also clone.
-    // Note: h2 also hits the same stored target's barriers, so disarm them?
-    // Wait: both barriers are 2-party, so release h1, then satisfy h2's entered+release.
-    release.wait();
+    assert!(
+        matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "h2 must wait for h1's target clone rather than returning None early"
+    );
+
+    // Release h1; both threads must complete with the valid target.
+    release_tx.send(()).unwrap();
     assert_eq!(h1.join().unwrap(), 7);
-    entered.wait();
-    release.wait();
-    assert_eq!(done_rx.recv().unwrap(), 7);
+    assert_eq!(done_rx.recv_timeout(timeout).unwrap(), Some(7));
     h2.join().unwrap();
 }
