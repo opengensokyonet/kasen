@@ -692,6 +692,7 @@ mod retry_preference;
 mod scripted_client;
 mod server_checks;
 mod server_name;
+mod share_lengths;
 mod ticket_full;
 mod ticket_isolation;
 mod ticket_messages;

@@ -32,7 +32,11 @@ use crate::{
     vector::LengthOutOfRangeError,
     width::Width,
 };
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 use bytes::Bytes;
 use core::{
     future::{Future, Ready, ready},
@@ -343,7 +347,7 @@ pub struct ZeroRttOnceTicketTable<T, R, K, Y: Synchronization, S> {
 /// index holding exactly the entries of `map`, but for `by_expiry`, which
 /// leaves out those without a [`Entry::lifetime_end`].
 struct TableEntries<T, S> {
-    map: HashMap<[u8; TICKET_LEN], Entry<T>, S>,
+    map: HashMap<[u8; TICKET_LEN], Arc<Entry<T>>, S>,
     /// The ticket of each entry by insertion sequence, oldest first.
     by_sequence: BTreeMap<u64, [u8; TICKET_LEN]>,
     /// The end of the ticket_lifetime of each entry, with its sequence.
@@ -368,24 +372,19 @@ impl<T, S: BuildHasher + Default> Default for TableEntries<T, S> {
 }
 
 impl<T, S: BuildHasher> TableEntries<T, S> {
-    fn insert(&mut self, key: [u8; TICKET_LEN], psk: StoredPsk, state: TicketState<T>) {
-        self.remove(&key);
-        let entry = Entry {
-            sequence: self.next_sequence,
-            psk,
-            state,
-        };
-        self.next_sequence += 1;
+    fn insert(&mut self, key: [u8; TICKET_LEN], entry: Entry<T>) -> Option<Arc<Entry<T>>> {
+        let replaced = self.remove(&key);
         self.by_sequence.insert(entry.sequence, key);
         if let Some(end) = entry.lifetime_end() {
             self.by_expiry.insert((end, entry.sequence));
         }
         self.by_authentication
             .insert((entry.state.resumable.authenticated_at, entry.sequence));
-        self.map.insert(key, entry);
+        self.map.insert(key, Arc::new(entry));
+        replaced
     }
 
-    fn remove(&mut self, key: &[u8; TICKET_LEN]) -> Option<Entry<T>> {
+    fn remove(&mut self, key: &[u8; TICKET_LEN]) -> Option<Arc<Entry<T>>> {
         let entry = self.map.remove(key)?;
         self.by_sequence.remove(&entry.sequence);
         if let Some(end) = entry.lifetime_end() {
@@ -396,29 +395,34 @@ impl<T, S: BuildHasher> TableEntries<T, S> {
         Some(entry)
     }
 
-    fn remove_sequence(&mut self, sequence: u64) {
+    fn remove_sequence(&mut self, sequence: u64, retired: &mut Vec<Arc<Entry<T>>>) {
         // invariant: every sequence in an index is in `by_sequence`.
         let key = self.by_sequence[&sequence];
-        self.remove(&key);
+        retired.extend(self.remove(&key));
     }
 
     /// Removes the oldest inserted entry; `false` when there is none.
-    fn evict_oldest(&mut self) -> bool {
+    fn evict_oldest(&mut self, retired: &mut Vec<Arc<Entry<T>>>) -> bool {
         let Some((_, &key)) = self.by_sequence.first_key_value() else {
             return false;
         };
-        self.remove(&key);
+        retired.extend(self.remove(&key));
         true
     }
 
     /// Removes exactly the entries that are [`Entry::expired`].
-    fn sweep(&mut self, now: UtcDateTime, max_resumption_lifetime: Option<Duration>) {
+    fn sweep(
+        &mut self,
+        now: UtcDateTime,
+        max_resumption_lifetime: Option<Duration>,
+        retired: &mut Vec<Arc<Entry<T>>>,
+    ) {
         // A stored lifetime is not zero, so it has passed once `now` reaches
         // its end, and not while the clock reads earlier than the issue.
         while let Some(&(end, sequence)) = self.by_expiry.first()
             && end <= now
         {
-            self.remove_sequence(sequence);
+            self.remove_sequence(sequence, retired);
         }
         let Some(limit) = max_resumption_lifetime else {
             return;
@@ -428,7 +432,7 @@ impl<T, S: BuildHasher> TableEntries<T, S> {
         while let Some(&(authenticated_at, sequence)) = self.by_authentication.first()
             && has_passed(authenticated_at, limit, now)
         {
-            self.remove_sequence(sequence);
+            self.remove_sequence(sequence, retired);
         }
     }
 }
@@ -599,30 +603,35 @@ where
     ) -> Self::Opening<'a, B> {
         let now = self.clock.now();
         let max_resumption_lifetime = self.settings.max_resumption_lifetime;
-        let found = self.entries.with(|entries| {
-            offered
-                .identities()
-                .iter()
-                .enumerate()
-                .find_map(|(index, identity)| {
-                    let key = <[u8; TICKET_LEN]>::try_from(identity.identity().as_ref()).ok()?;
-                    let entry = entries.map.get(&key)?;
-                    if entry.expired(now, max_resumption_lifetime) {
+        let found = offered
+            .identities()
+            .iter()
+            .enumerate()
+            .find_map(|(index, identity)| {
+                let key = <[u8; TICKET_LEN]>::try_from(identity.identity().as_ref()).ok()?;
+                // Keep the snapshot alive through removal. Both cloning the target
+                // and dropping an expired target may reenter the table.
+                let (entry, expired) = self.entries.with(|entries| {
+                    let entry = Arc::clone(entries.map.get(&key)?);
+                    let expired = entry.expired(now, max_resumption_lifetime);
+                    if expired {
                         entries.remove(&key);
-                        return None;
                     }
-                    // invariant: `PreSharedKey` holds at most 65535 bytes of
-                    // identities, so the index fits in `u16`.
-                    let index = PskIndex::new(u16::try_from(index).expect("index of an identity"));
-                    let opened = TableOpened {
-                        entries: self.entries.clone(),
-                        key,
-                        psk: entry.psk.copy(),
-                        state: entry.state.clone(),
-                    };
-                    Some(OpenedTicket { index, opened })
-                })
-        });
+                    Some((entry, expired))
+                })?;
+                if expired {
+                    return None;
+                }
+                // An identity occupies several bytes of a u16-length vector.
+                let index = PskIndex::new(u16::try_from(index).expect("index of an identity"));
+                let opened = TableOpened {
+                    entries: self.entries.clone(),
+                    key,
+                    psk: entry.psk.copy(),
+                    state: entry.state.clone(),
+                };
+                Some(OpenedTicket { index, opened })
+            });
         ready(found)
     }
 }
@@ -728,16 +737,22 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
             .random
             .random()
             .context(seal_ticket_error::RandomSnafu)?;
-        let state = TicketState {
+        let mut pending = Some(TicketState {
             resumable: self.resumable,
             ticket_age_add,
             issued_at: now,
             lifetime,
             early_data: settings.early_data,
-        };
+        });
+        // Release displaced targets only after the table borrow ends.
+        let mut retired = Vec::new();
         self.table.entries.with(|entries| {
+            let sequence = entries.next_sequence;
+            let Some(next) = sequence.checked_add(1) else {
+                return seal_ticket_error::TableFullSnafu.fail();
+            };
             if entries.map.len() >= settings.capacity {
-                entries.sweep(now, settings.max_resumption_lifetime);
+                entries.sweep(now, settings.max_resumption_lifetime, &mut retired);
             }
             if entries.map.len() >= settings.capacity {
                 match settings.full_policy {
@@ -747,14 +762,24 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
                             return seal_ticket_error::TableFullSnafu.fail();
                         }
                         while entries.map.len() >= settings.capacity {
-                            if !entries.evict_oldest() {
+                            if !entries.evict_oldest(&mut retired) {
                                 return seal_ticket_error::TableFullSnafu.fail();
                             }
                         }
                     }
                 }
             }
-            entries.insert(key, psk.into(), state);
+            // Only this successful path takes the target.
+            let state = pending.take().expect("one insertion");
+            retired.extend(entries.insert(
+                key,
+                Entry {
+                    sequence,
+                    psk: psk.into(),
+                    state,
+                },
+            ));
+            entries.next_sequence = next;
             Ok(())
         })?;
         // invariant: the key is 16 bytes, within 1..=65535.
@@ -775,7 +800,7 @@ pub enum SealTicketError {
         /// The failure of the random source.
         source: RandomError,
     },
-    /// The table holds as many unexpired tickets as it may.
+    /// The table has reached its capacity or exhausted its insertion sequence.
     #[snafu(display("ticket table full"))]
     TableFull,
 }
@@ -802,7 +827,8 @@ impl<T, Y: Synchronization, S: BuildHasher> Opened<T> for TableOpened<T, Y, S> {
     fn admit_early_data(self, _hello: impl FnOnce() -> ClientHelloKey) -> Ready<bool> {
         let spent = self
             .entries
-            .with(|entries| entries.remove(&self.key).is_some());
+            .with(|entries| entries.remove(&self.key))
+            .is_some();
         ready(spent && self.state.early_data)
     }
 }

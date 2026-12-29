@@ -482,3 +482,79 @@ fn a_lifetime_past_the_range_of_time_does_not_expire() {
     assert!(opens(&table, &ticket));
     assert_indexed(&table);
 }
+
+#[test]
+fn opening_allows_identity_and_target_to_query_the_table() {
+    use alloc::rc::Rc;
+    use core::cell::{Cell, OnceCell};
+    use nitori_sync::RefCellSynchronization;
+
+    type LocalTable = ZeroRttOnceTicketTable<
+        Target,
+        AwsLcBackend,
+        Arc<TestClock>,
+        RefCellSynchronization,
+        RandomState,
+    >;
+    struct Target(Rc<OnceCell<LocalTable>>, Rc<Cell<usize>>);
+    impl Clone for Target {
+        fn clone(&self) -> Self {
+            if let Some(table) = self.0.get() {
+                self.1.set(table.len());
+            }
+            Self(self.0.clone(), self.1.clone())
+        }
+    }
+    struct Identity<'a>(&'a LocalTable, &'a Cell<usize>, &'a [u8]);
+    impl AsRef<[u8]> for Identity<'_> {
+        fn as_ref(&self) -> &[u8] {
+            self.1.set(self.0.len());
+            self.2
+        }
+    }
+
+    let clock = clock();
+    let table = LocalTable::new(AwsLcBackend, clock.clone(), 1, TicketLifetime::MAX, true, 1);
+    let handle = Rc::new(OnceCell::new());
+    let cloned = Rc::new(Cell::new(0));
+    let session = Resumable {
+        target: Target(handle.clone(), cloned.clone()),
+        suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+        application_protocol: None,
+        transport_parameters: Bytes::new(),
+        scope: ResumptionScope::empty(),
+        authenticated_at: clock.now(),
+    };
+    let slot = now(table.issuing(&session).next()).unwrap();
+    let ticket = now(slot.seal(psk(1), &TicketNonce::new([0]).unwrap(), 0, no_limit())).unwrap();
+    let read = Cell::new(0);
+    let offer = OfferedPsks::new(
+        vec![PskIdentity::new(Identity(&table, &read, ticket.ticket()), 0).unwrap()],
+        vec![PskBinderEntry::new(Identity(&table, &read, &[0; 32])).unwrap()],
+    )
+    .unwrap();
+    read.set(0);
+    assert!(handle.set(table.clone()).is_ok());
+    let opened = now(table.open(&offer)).unwrap().opened;
+    assert_eq!(read.get(), 1);
+    assert_eq!(cloned.get(), 1);
+    assert!(now(opened.admit_early_data(hello)));
+    assert!(table.is_empty());
+}
+
+#[test]
+fn sequence_exhaustion_preserves_the_oldest_ticket_and_indexes() {
+    let table = table(&clock(), true, 1).with_full_policy(TableFullPolicy::EvictOldest);
+    table
+        .entries
+        .with(|entries| entries.next_sequence = u64::MAX - 1);
+    let first = issue(&table, 1);
+    let slot = now(table.issuing(&session(table.clock.now())).next()).unwrap();
+    let nonce = TicketNonce::new([2]).unwrap();
+    assert!(matches!(
+        now(slot.seal(psk(2), &nonce, 0, no_limit())),
+        Err(SealTicketError::TableFull)
+    ));
+    assert!(opens(&table, &first));
+    assert_indexed(&table);
+}

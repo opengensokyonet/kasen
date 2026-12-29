@@ -343,11 +343,10 @@ impl<Y: Synchronization> Default for SpkiDistrustList<Y> {
 
 impl<Y: Synchronization> fmt::Debug for SpkiDistrustList<Y> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.keys.with(|keys| {
-            f.debug_struct("SpkiDistrustList")
-                .field("keys", keys)
-                .finish()
-        })
+        let keys = self.keys.with(|keys| keys.clone());
+        f.debug_struct("SpkiDistrustList")
+            .field("keys", &keys)
+            .finish()
     }
 }
 
@@ -375,6 +374,24 @@ impl<Y: Synchronization> Distrust for SpkiDistrustList<Y> {
     fn contains(&self, spki: &[u8]) -> bool {
         self.keys.with(|keys| keys.contains(spki))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn formatting_distrust_keys_allows_reentrant_queries() {
+    use core::fmt::Write as _;
+    use nitori_sync::RefCellSynchronization;
+
+    struct Writer<'a>(&'a SpkiDistrustList<RefCellSynchronization>);
+    impl fmt::Write for Writer<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            assert!(self.0.contains(b"key"));
+            Ok(())
+        }
+    }
+
+    let list = SpkiDistrustList::new([b"key".as_slice()]);
+    write!(Writer(&list), "{list:?}").unwrap();
 }
 
 /// A revocation check that checks nothing: every path passes.

@@ -75,6 +75,8 @@ struct Holding {
 
 #[derive(Default)]
 struct State {
+    slots: AtomicUsize,
+    seals: AtomicUsize,
     waiting: AtomicBool,
     released: AtomicBool,
     answered: AtomicBool,
@@ -265,6 +267,7 @@ impl<I: Issuing> Issuing for Held<I> {
 
     fn next(&mut self) -> Self::Next<'_> {
         let holding = self.holding.clone();
+        holding.state.slots.fetch_add(1, SeqCst);
         let next = holding.request(Service::NextTicket, self.inner.next());
         async move { next.await.map(|slot| holding.around(slot)) }
     }
@@ -281,6 +284,7 @@ impl<S: TicketSlot> TicketSlot for Held<S> {
         ticket_age_add: u32,
         remaining: RemainingResumption,
     ) -> Self::Sealing {
+        self.holding.state.seals.fetch_add(1, SeqCst);
         let sealing = self.inner.seal(psk, nonce, ticket_age_add, remaining);
         self.holding.request(Service::Sealing, sealing)
     }
@@ -681,6 +685,55 @@ fn a_refusal_that_is_there_at_the_close_is_not_the_failure() {
     ));
     assert!(holding.answered());
     assert_eq!(wire.client.parameters.connection.failures, 0);
+}
+
+#[test]
+fn a_slot_ready_at_close_does_not_seal_or_store_a_ticket() {
+    let endpoints = Endpoints::new();
+    let holding = Holding::new(Service::NextTicket);
+    run_to_the_held_server!(server, wire, &endpoints, &holding);
+    assert!(holding.waiting());
+    assert!(endpoints.server_tickets.is_empty());
+    holding.release();
+    wire.server.parameters.connection.close();
+    assert!(matches!(
+        poll_on!(server, wire.server, Waker::noop()),
+        Poll::Ready(ControlFlow::Break(Ok(())))
+    ));
+    assert!(holding.answered());
+    assert_eq!(holding.state.seals.load(SeqCst), 0);
+    assert!(endpoints.server_tickets.is_empty());
+    assert_eq!(wire.server.parameters.connection.failures, 0);
+}
+
+#[test]
+fn a_seal_failure_ready_at_close_does_not_request_another_slot() {
+    use kasen_handshake::{
+        message::new_session_ticket::TicketLifetime, server::ticket::ZeroRttOnceTicketTable,
+    };
+
+    let mut endpoints = Endpoints::new();
+    endpoints.server_tickets = ZeroRttOnceTicketTable::new(
+        AwsLcBackend,
+        Arc::clone(&endpoints.clock),
+        2,
+        TicketLifetime::MAX,
+        true,
+        0,
+    );
+    let holding = Holding::new(Service::Sealing);
+    run_to_the_held_server!(server, wire, &endpoints, &holding);
+    assert!(holding.waiting());
+    holding.release();
+    wire.server.parameters.connection.close();
+    assert!(matches!(
+        poll_on!(server, wire.server, Waker::noop()),
+        Poll::Ready(ControlFlow::Break(Ok(())))
+    ));
+    assert!(holding.answered());
+    assert_eq!(holding.state.slots.load(SeqCst), 1);
+    assert_eq!(holding.state.seals.load(SeqCst), 1);
+    assert!(endpoints.server_tickets.is_empty());
 }
 
 /// Once the handshake has completed, an answer that is there does not make the

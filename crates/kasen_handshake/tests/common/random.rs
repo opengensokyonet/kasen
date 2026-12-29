@@ -1,9 +1,10 @@
 //! aws-lc-rs with random bytes a test can look at and withhold.
 
 use nitori_crypto::{
-    BadSignatureError, Digest, ExpandLength, Hash, HashAlgorithm, Hkdf, Hmac, Issuer, KeyExchange,
-    KeyGenerationFailedError, KeyShare, NamedGroup, Random, RandomError, Secret, ServerShareError,
-    SignatureScheme, SignatureVerify, Supported, TagMismatchError,
+    BadSignatureError, CompleteError, Digest, ExpandLength, Hash, HashAlgorithm, Hkdf, Hmac,
+    Issuer, KeyExchange, KeyGenerationFailedError, KeyShare, NamedGroup, Random, RandomError,
+    Secret, ServerShareError, SignatureScheme, SignatureVerify, StartedExchange, Supported,
+    TagMismatchError,
 };
 use nitori_crypto_aws_lc::AwsLcBackend;
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,27 @@ pub struct AgeAdds {
 }
 
 #[derive(Clone, Default)]
-pub struct WatchedRandomBackend(pub Arc<Mutex<AgeAdds>>);
+pub struct WatchedRandomBackend(pub Arc<Mutex<AgeAdds>>, pub Option<usize>);
+
+/// Override the public share length to exercise the message size checks.
+pub struct Exchange {
+    inner: <AwsLcBackend as KeyExchange>::Started,
+    share: Option<KeyShare>,
+}
+
+impl StartedExchange for Exchange {
+    fn group(&self) -> NamedGroup {
+        self.inner.group()
+    }
+
+    fn share(&self) -> &KeyShare {
+        self.share.as_ref().unwrap_or_else(|| self.inner.share())
+    }
+
+    fn complete(self, peer: &[u8]) -> Result<Secret, CompleteError> {
+        self.inner.complete(peer)
+    }
+}
 
 mod token {
     pub struct Token(());
@@ -119,7 +140,7 @@ impl Hkdf for WatchedRandomBackend {
 }
 
 impl KeyExchange for WatchedRandomBackend {
-    type Started = <AwsLcBackend as KeyExchange>::Started;
+    type Started = Exchange;
 
     fn named_groups(&self) -> &[NamedGroup] {
         AwsLcBackend.named_groups()
@@ -136,14 +157,21 @@ impl KeyExchange for WatchedRandomBackend {
         group: Supported<Self, NamedGroup>,
         client_share: &[u8],
     ) -> Result<(KeyShare, Secret), ServerShareError> {
-        AwsLcBackend.server_share(group_of(group), client_share)
+        let (share, secret) = AwsLcBackend.server_share(group_of(group), client_share)?;
+        let share = self
+            .1
+            .map_or(share, |len| KeyShare::from_slice(&vec![0; len]));
+        Ok((share, secret))
     }
 
     fn start(
         &self,
         group: Supported<Self, NamedGroup>,
     ) -> Result<Self::Started, KeyGenerationFailedError> {
-        KeyExchange::start(&AwsLcBackend, group_of(group))
+        Ok(Exchange {
+            inner: KeyExchange::start(&AwsLcBackend, group_of(group))?,
+            share: self.1.map(|len| KeyShare::from_slice(&vec![0; len])),
+        })
     }
 }
 

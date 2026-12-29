@@ -516,6 +516,14 @@ pub mod codec {
     /// # Errors
     ///
     /// [`ReadHandshakeMessageError`].
+    ///
+    /// # Panics
+    ///
+    /// The synchronous entry point polls once. The host and every nested
+    /// read, including reads forwarded by adapters, must always be ready.
+    /// This operation waits only for those reads. A pending poll panics
+    /// and discards the partial message. Consumed bytes stay consumed, so
+    /// do not restart the operation at the current input position.
     #[call(sync)]
     pub async fn read_handshake_message<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
         io: &mut A,

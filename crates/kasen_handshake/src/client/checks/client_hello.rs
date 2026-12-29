@@ -10,10 +10,10 @@ use crate::{
     crypto::TlsCrypto,
     extension::pre_shared_key::InvalidOfferedPsksError,
     extension::{
-        ExtensionType, OpaqueData,
+        ExtensionType, InvalidExtensionBlockError, OpaqueData,
         alpn::{ProtocolName, ProtocolNameList},
         cookie::Cookie,
-        key_share::{ClientShares, KeyShareEntry},
+        key_share::{ClientShares, InvalidClientSharesError, KeyShareEntry},
         pre_shared_key::{OfferedPsks, PskBinderEntry, PskIdentity},
         psk_key_exchange_modes::PskKeyExchangeMode,
         server_name::ServerName,
@@ -219,6 +219,33 @@ pub enum ClientHelloError {
 }
 
 impl ClientHelloError {
+    // A component of the extension block failed its own length check.
+    // Preserve that field's range, including its length prefixes.
+    fn extension_length(source: LengthOutOfRangeError) -> Self {
+        Self::ClientHello {
+            source: InvalidClientHelloError::Extensions {
+                source: InvalidExtensionBlockError::Length { source },
+            },
+        }
+    }
+
+    fn too_long_with_ticket(&self) -> bool {
+        let source = match self {
+            Self::TicketIdentity { source }
+            | Self::OfferedPsks {
+                source: InvalidOfferedPsksError::Length { source },
+            }
+            | Self::ClientHello {
+                source:
+                    InvalidClientHelloError::Extensions {
+                        source: InvalidExtensionBlockError::Length { source },
+                    },
+            } => source,
+            _ => return false,
+        };
+        source.length() > source.max()
+    }
+
     /// The alert the failure calls for.
     pub const fn alert(&self) -> AlertDescription {
         AlertDescription::INTERNAL_ERROR
@@ -229,7 +256,8 @@ impl ClientHelloError {
 /// extensions, the binder of the ticket, and whether 0-RTT is offered.
 ///
 /// A ticket past its ticket_lifetime, which is 7 days at most, counts as
-/// none (RFC 9846 §4.3.11.1, §4.7.1).
+/// none (RFC 9846 §4.3.11.1, §4.7.1). If the ticket would make the first
+/// hello too long, the client offers neither a PSK nor early data.
 ///
 /// 0-RTT is offered when `input.early_data`, the ticket allows it, the
 /// ticket's application protocol is offered again and its suite is offered
@@ -262,7 +290,7 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     // One time decides whether the ticket has expired and gives its age.
     let now = clock.now();
     let ticket = ticket.filter(|ticket| !ticket.expired(now));
-    let ticket = ticket.and_then(|ticket| {
+    let mut ticket = ticket.and_then(|ticket| {
         let hash = offer
             .suites()
             .iter()
@@ -311,7 +339,15 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     let psk = ticket
         .as_ref()
         .map(|offered| (offered, zero_rtt_suite.is_some()));
-    let hello = kept.hello(None, psk, now)?;
+    // Only the first hello can freely omit the PSK (RFC 9846 §4.2.2).
+    // Reuse the same exchanges and random, and bind only the final offer.
+    let hello = match kept.hello(None, psk, now) {
+        Err(error) if ticket.is_some() && error.too_long_with_ticket() => {
+            ticket = None;
+            kept.hello(None, None, now)?
+        }
+        result => result?,
+    };
     kept.offered.extensions = extension_types(&hello);
     let (encoded, psk, early_data) = match ticket {
         Some(offered) => {
@@ -347,6 +383,62 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     })
 }
 
+/// The extensions common to a full handshake and a resumption attempt.
+fn base_extensions<C>(
+    offer: &Offer<C>,
+    target: &ServerTarget,
+    protocols: Option<&ProtocolNameList<Bytes>>,
+    shares: ClientShares<Bytes>,
+    transport_parameters: OpaqueData<Bytes>,
+    cookie: Option<&Cookie<Bytes>>,
+) -> Vec<ClientHelloExtension<Bytes>> {
+    use ClientHelloExtension as X;
+    let groups = CodePointList::new(offer.groups().iter().map(Supported::algorithm).collect())
+        // invariant: `Offer` checks the length of its lists.
+        .expect("the groups of an offer");
+    let schemes = CodePointList::new(
+        offer
+            .signature_schemes()
+            .iter()
+            .map(Supported::algorithm)
+            .collect(),
+    )
+    // invariant: `Offer` checks the length of its lists.
+    .expect("the signature schemes of an offer");
+    let mut extensions = vec![
+        // invariant: a DNS name is at most 253 bytes.
+        X::ServerName(
+            ServerName::new(Bytes::copy_from_slice(target.host_name().as_bytes()))
+                .expect("a DNS name"),
+        ),
+        X::SupportedVersions(
+            // invariant: one version fits.
+            CodePointList::new(vec![ProtocolVersion::TLS_1_3]).expect("one version"),
+        ),
+        X::SupportedGroups(groups),
+        X::SignatureAlgorithms(schemes),
+    ];
+    if let Some(protocols) = protocols {
+        extensions.push(X::ApplicationLayerProtocolNegotiation(protocols.clone()));
+    }
+    if offer.signed_certificate_timestamps() {
+        extensions.push(X::SignedCertificateTimestamp);
+    }
+    extensions.push(X::KeyShare(shares));
+    extensions.push(X::QuicTransportParameters(transport_parameters));
+    if let Some(cookie) = cookie {
+        extensions.push(X::Cookie(cookie.clone()));
+    }
+    // Every hello names psk_dhe_ke: the mode restricts the tickets the
+    // server sends too, and a server may send none without it (RFC 9846
+    // §4.3.9).
+    extensions.push(X::PskKeyExchangeModes(
+        // invariant: one mode fits.
+        ByteCodePointList::new(vec![PskKeyExchangeMode::PSK_DHE_KE]).expect("one mode"),
+    ));
+    extensions
+}
+
 impl<C: TlsCrypto> Kept<C> {
     /// The ClientHello with the key shares held, the `cookie` of a
     /// HelloRetryRequest, and, for `psk`, the identity of its ticket with a
@@ -369,67 +461,39 @@ impl<C: TlsCrypto> Kept<C> {
         )
         // invariant: `Offer` checks the length of its lists.
         .expect("the suites of an offer");
-        let groups = CodePointList::new(
-            self.offer
-                .groups()
-                .iter()
-                .map(Supported::algorithm)
-                .collect(),
-        )
-        // invariant: as for the suites.
-        .expect("the groups of an offer");
-        let schemes = CodePointList::new(self.offered.signature_schemes.clone())
-            // invariant: as for the suites.
-            .expect("the signature schemes of an offer");
         let shares = self
             .exchanges
             .iter()
             .map(|exchange| {
-                // invariant: a backend's share is the size of its group's share.
                 KeyShareEntry::new(
                     exchange.group(),
                     Bytes::copy_from_slice(exchange.share().as_bytes()),
                 )
-                .expect("a key share of the group")
             })
-            .collect();
-        // invariant: the offer has one share at most of each group.
-        let shares = ClientShares::new(shares).expect("one share of each group");
-        let mut extensions = vec![
-            // invariant: a DNS name is at most 253 bytes.
-            X::ServerName(
-                ServerName::new(Bytes::copy_from_slice(
-                    self.offered.target.host_name().as_bytes(),
-                ))
-                .expect("a DNS name"),
-            ),
-            X::SupportedVersions(
-                // invariant: one version fits.
-                CodePointList::new(vec![ProtocolVersion::TLS_1_3]).expect("one version"),
-            ),
-            X::SupportedGroups(groups),
-            X::SignatureAlgorithms(schemes),
-        ];
-        if let Some(protocols) = &self.offered.application_protocols {
-            extensions.push(X::ApplicationLayerProtocolNegotiation(protocols.clone()));
-        }
-        if self.offer.signed_certificate_timestamps() {
-            extensions.push(X::SignedCertificateTimestamp);
-        }
-        extensions.push(X::KeyShare(shares));
-        extensions.push(X::QuicTransportParameters(
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ClientHelloError::extension_length)?;
+        let shares = ClientShares::new(shares).map_err(|error| match error {
+            InvalidClientSharesError::Length { source } => {
+                ClientHelloError::extension_length(source)
+            }
+            // Offer already rejects duplicate groups. The backend did not
+            // generate a share for each requested group.
+            InvalidClientSharesError::DuplicateGroup { source } => {
+                ClientHelloError::KeyGeneration {
+                    source: KeyGenerationFailedError {
+                        group: source.group(),
+                    },
+                }
+            }
+        })?;
+        let mut extensions = base_extensions(
+            &self.offer,
+            &self.offered.target,
+            self.offered.application_protocols.as_ref(),
+            shares,
             self.transport_parameters.clone(),
-        ));
-        if let Some(cookie) = cookie {
-            extensions.push(X::Cookie(cookie.clone()));
-        }
-        // Every hello names psk_dhe_ke: the mode restricts the tickets the
-        // server sends too, and a server may send none without it (RFC 9846
-        // §4.3.9).
-        extensions.push(X::PskKeyExchangeModes(
-            // invariant: one mode fits.
-            ByteCodePointList::new(vec![PskKeyExchangeMode::PSK_DHE_KE]).expect("one mode"),
-        ));
+            cookie,
+        );
         if let Some((OfferedTicket { ticket, hash }, early_data)) = psk {
             if early_data {
                 extensions.push(X::EarlyData);

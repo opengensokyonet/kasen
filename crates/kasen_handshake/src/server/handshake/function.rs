@@ -492,13 +492,18 @@ where
     let remaining = |now| RemainingResumption::at(authenticated_at, now, max_resumption_lifetime);
     // The nonces of a connection's tickets differ (RFC 9846 §4.7.1).
     let mut count: u64 = 0;
-    while remaining(clock.now()).is_some()
+    // Every retry, including a skipped ticket, must pass the close check
+    // before asking the policy for another slot.
+    while let Some(next) = count.checked_add(1)
+        && io.with(|view| W::closed(view.into_pin())).is_none()
+        && remaining(clock.now()).is_some()
         && let Some(slot) = unless_closed!(io, W, issuing.next())
+        && io.with(|view| W::closed(view.into_pin())).is_none()
     {
         // invariant: eight bytes are within the 255 of a nonce.
         let nonce = TicketNonce::new(Bytes::copy_from_slice(&count.to_be_bytes()))
             .expect("an eight-byte nonce");
-        count += 1;
+        count = next;
         let ticket_age_add = match Random::random(&backend) {
             Ok(bytes) => u32::from_be_bytes(bytes),
             Err(source) => {
@@ -511,6 +516,11 @@ where
         let Some(left) = remaining(clock.now()) else {
             break;
         };
+        // A ready slot wins the race with close, but seal can store a
+        // ticket synchronously, even before its future is polled.
+        if io.with(|view| W::closed(view.into_pin())).is_some() {
+            break;
+        }
         let ticket = match unless_closed!(io, W, slot.seal(psk, &nonce, ticket_age_add, left)) {
             Ok(ticket) => ticket,
             Err(source) => {

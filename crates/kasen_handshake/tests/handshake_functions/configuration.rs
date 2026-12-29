@@ -672,3 +672,32 @@ fn a_protocol_configuration_may_refuse() {
         ["take first message", "configure", "fail"]
     );
 }
+
+#[test]
+fn an_optional_ticket_that_overflows_the_block_leaves_a_full_handshake() {
+    let endpoints = Endpoints::new();
+    connect!(&endpoints, Wire::new(), "example.com", unchanged);
+    let target = ServerTarget::from_host_name("example.com").unwrap();
+    let scope = ResumptionScope::empty();
+    let tickets = &endpoints.client_tickets;
+    let mut ticket = tickets.take(&target, &scope).unwrap();
+    // The ticket fits pre_shared_key alone. With the transport parameters
+    // the extension block would exceed 65535 bytes even without early data.
+    ticket.ticket = Bytes::from(vec![1; 4096]);
+    tickets.store(&target, &scope, ticket);
+
+    let mut wire = Wire::new();
+    wire.client.parameters.local = Bytes::from(vec![2; 62_000]);
+    let limits = MessageLimits {
+        client_hello: MessageLimit::new(70_000).unwrap(),
+        ..MessageLimits::default()
+    };
+    let server = Serve::new(server_handshake!(&endpoints), limits);
+    let client = Connect::new(client_handshake!(&endpoints, "example.com"));
+    let result = run_both!(&mut wire, server, client);
+    assert!(matches!(result.server_end, Some(Ok(()))));
+    let agreed = agreed(&result.server_events, &result.client_events);
+    assert!(!agreed.resumed);
+    assert_eq!(agreed.early_data, EarlyDataOutcome::NotOffered);
+    assert_eq!(wire.seen(Sender::Client, HandshakeType::CLIENT_HELLO), 1);
+}
