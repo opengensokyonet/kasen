@@ -71,6 +71,7 @@ use snafu::{ResultExt, Snafu, ensure};
 
 mod client;
 mod early;
+pub mod record;
 #[cfg(test)]
 mod tests;
 

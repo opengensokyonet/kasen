@@ -1,9 +1,9 @@
 //! The ClientHello a server may continue with.
 //!
-//! [`CheckedClientHello::check`] is the only way to the value that the rest
-//! of a server's checks take: [`Selection`](crate::server::selection::Selection)
-//! is made from it, and so is every key of the handshake. The check is of one
-//! message; it reads and writes nothing.
+//! [`CheckedClientHello::check`] and [`CheckedClientHello::check_for`] check a
+//! single message without performing I/O. A server's
+//! [`Selection`](crate::server::selection::Selection) and all its handshake
+//! keys are derived from the checked ClientHello.
 //!
 //! [`read_first_client_hello`] reads the first ClientHello of a connection
 //! from the CRYPTO bytes.
@@ -16,26 +16,31 @@ use crate::{
         HandshakeMessage,
         client_hello::{ClientHello, ClientHelloExtension},
     },
+    profile::{QuicProfile, TransportProfile},
     server::{choice::ClientOffer, layers::AcceptedHello},
     version::ProtocolVersion,
 };
 use bytes::Bytes;
+use core::marker::PhantomData;
 use nitori_crypto::SignatureScheme;
 use snafu::Snafu;
 
 mod first;
+#[cfg(test)]
+mod tests;
 
 pub use first::*;
 
-/// A ClientHello a server may continue with: its legacy_session_id is empty
-/// (RFC 9001 §8.4), it offers TLS 1.3 (RFC 9846 §4.3.1), and it has
-/// `supported_groups`, `key_share`, `quic_transport_parameters` and, with
-/// `pre_shared_key`, `psk_key_exchange_modes`, or, without it,
-/// `signature_algorithms` (RFC 9846 §9.2, §4.3.9, RFC 9001 §8.2).
+/// A ClientHello offering TLS 1.3, `supported_groups`, `key_share` and
+/// either `pre_shared_key` with `psk_key_exchange_modes` or
+/// `signature_algorithms` (RFC 9846 §9.2, §4.3.9).
 ///
-/// `S` is the state of the layers that opened it.
+/// `S` is the state of the layers that opened it. The transport profile
+/// `R` defaults to QUIC, which additionally requires an empty
+/// legacy_session_id and `quic_transport_parameters` (RFC 9001 §8.2, §8.4).
 #[derive(Clone, Debug)]
-pub struct CheckedClientHello<S = ()> {
+pub struct CheckedClientHello<S = (), R = QuicProfile> {
+    profile: PhantomData<R>,
     accepted: AcceptedHello<S>,
     transport_parameters: Bytes,
 }
@@ -48,11 +53,24 @@ impl<S> CheckedClientHello<S> {
     /// [`ClientHelloError`], which converts into the
     /// [`HandshakeError`](crate::handshake::HandshakeError) of a server.
     pub fn check(accepted: AcceptedHello<S>) -> Result<Self, ClientHelloError> {
+        Self::check_for(accepted)
+    }
+}
+
+impl<S, R: TransportProfile> CheckedClientHello<S, R> {
+    /// Checks the opened ClientHello according to the transport profile.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientHelloError`] if a TLS or transport requirement is not met.
+    pub fn check_for(accepted: AcceptedHello<S>) -> Result<Self, ClientHelloError> {
         let hello = accepted.client_hello();
         if !offers_tls13(hello) {
             return Err(ClientHelloRequirementError::UnsupportedVersion.into());
         }
-        LegacySessionIdError::check(*hello.legacy_session_id())?;
+        if R::QUIC {
+            LegacySessionIdError::check(*hello.legacy_session_id())?;
+        }
         let psk_dhe = match (hello.pre_shared_key(), psk_modes(hello)) {
             (Some(_), None) => {
                 return Err(ClientHelloRequirementError::MissingPskKeyExchangeModes.into());
@@ -77,15 +95,22 @@ impl<S> CheckedClientHello<S> {
             (None, _) => return Err(ClientHelloRequirementError::MissingSupportedGroups.into()),
             (Some(_), None) => return Err(ClientHelloRequirementError::MissingKeyShare.into()),
         }
-        let transport_parameters = hello
-            .extensions()
-            .iter()
-            .find_map(|extension| match extension {
-                ClientHelloExtension::QuicTransportParameters(data) => Some(data.data().clone()),
-                _ => None,
-            })
-            .ok_or(ClientHelloRequirementError::MissingQuicTransportParameters)?;
+        let transport_parameters = if R::QUIC {
+            hello
+                .extensions()
+                .iter()
+                .find_map(|extension| match extension {
+                    ClientHelloExtension::QuicTransportParameters(data) => {
+                        Some(data.data().clone())
+                    }
+                    _ => None,
+                })
+                .ok_or(ClientHelloRequirementError::MissingQuicTransportParameters)?
+        } else {
+            Bytes::new()
+        };
         Ok(Self {
+            profile: PhantomData,
             accepted,
             transport_parameters,
         })
@@ -111,9 +136,17 @@ impl<S> CheckedClientHello<S> {
         ClientOffer::from_client_hello(self.client_hello())
     }
 
-    /// The client's `quic_transport_parameters`.
+    /// The client's `quic_transport_parameters`, empty for TLS records.
     pub fn transport_parameters(&self) -> &Bytes {
         &self.transport_parameters
+    }
+
+    /// Whether the client offered early data.
+    pub fn offers_early_data(&self) -> bool {
+        self.client_hello()
+            .extensions()
+            .iter()
+            .any(|extension| matches!(extension, ClientHelloExtension::EarlyData))
     }
 
     /// Whether the client names psk_dhe_ke, the one PSK mode a server
@@ -212,7 +245,7 @@ impl ClientHelloError {
 }
 
 /// A ClientHello does not offer what a server of TLS 1.3 with (EC)DHE in
-/// QUIC requires.
+/// the selected transport profile requires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 pub enum ClientHelloRequirementError {
     /// TLS 1.3 is not in `supported_versions`.

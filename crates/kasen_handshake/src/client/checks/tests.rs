@@ -141,3 +141,5 @@ fn each_failure_of_a_check_calls_for_its_alert() {
         A::ILLEGAL_PARAMETER,
     );
 }
+
+mod record;

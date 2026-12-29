@@ -122,10 +122,32 @@ pub fn check_post_handshake_message(
         }
         None => false,
     };
+    Ok(keep_ticket(ticket, early_data))
+}
+
+/// Checks a NewSessionTicket received over the TLS record layer. Any byte
+/// limit in `early_data` is valid (RFC 8446 §4.6.1). Tickets are kept for
+/// 1-RTT resumption only, so no byte limit authorizes sending early data.
+/// The discard rules are the same as for [`check_post_handshake_message`].
+///
+/// # Errors
+///
+/// [`ReadNewSessionTicketError`] for a malformed ticket or another message.
+pub fn check_record_ticket(
+    message: &HandshakeMessage,
+) -> Result<Option<CheckedNewSessionTicket>, ReadNewSessionTicketError> {
+    let ticket = read_new_session_ticket(&mut message.encoded().clone())?;
+    Ok(keep_ticket(ticket, false))
+}
+
+fn keep_ticket(
+    ticket: NewSessionTicket<Bytes>,
+    early_data: bool,
+) -> Option<CheckedNewSessionTicket> {
     if ticket.ticket_lifetime().seconds() == 0 || ticket.ticket().len() > MAX_TICKET_LEN {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(CheckedNewSessionTicket { ticket, early_data }))
+    Some(CheckedNewSessionTicket { ticket, early_data })
 }
 
 impl CheckedNewSessionTicket {

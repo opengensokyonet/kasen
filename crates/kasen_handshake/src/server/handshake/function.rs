@@ -17,7 +17,7 @@ use crate::{
     handshake_io::{alert, finish_handshake, transport, unless_closed},
     key_log::{KeyLog, KeyLogLabel},
     message::{
-        HandshakeMessage, HelloRandom, MessageLimits, ReceivedMessageType,
+        HandshakeMessage, HelloRandom, LegacySessionId, MessageLimits, ReceivedMessageType,
         certificate::{Certificate, CertificateEntry, CertificateList, codec::write_certificate},
         certificate_verify::{CertificateVerify, codec::write_certificate_verify},
         client_hello::{ClientHello, ClientHelloExtension},
@@ -34,6 +34,7 @@ use crate::{
             codec::{write_hello_retry_request, write_server_hello},
         },
     },
+    profile::{QuicProfile, TransportProfile},
     role::Server,
     schedule::{ResumptionSecret, VerifiedClientFinished},
     server::{
@@ -156,13 +157,14 @@ where
         }
     };
 
-    let (completed, error) = match complete(&mut io, config, first).await {
-        Ok(issuance) => match issue_tickets(&mut io, issuance).await {
-            Ok(()) => return Ok(()),
-            Err(error) => (true, error),
-        },
-        Err(error) => (false, error),
-    };
+    let (completed, error) =
+        match complete(QuicProfile, &mut io, config, first, |_, _| Ok(())).await {
+            Ok(issuance) => match issue_tickets(QuicProfile, &mut io, issuance).await {
+                Ok(()) => return Ok(()),
+                Err(error) => (true, error),
+            },
+            Err(error) => (false, error),
+        };
     finish_handshake!(io, W, completed, error)
 }
 
@@ -181,7 +183,7 @@ type Failed<L, S, P, W> = ProjectedError<
 >;
 
 /// What issuing tickets needs of the completed handshake.
-struct TicketIssuance<B: TlsCrypto, I, Z, O> {
+pub(super) struct TicketIssuance<B: TlsCrypto, I, Z, O> {
     backend: B,
     clock: Z,
     failures: O,
@@ -194,12 +196,18 @@ struct TicketIssuance<B: TlsCrypto, I, Z, O> {
 /// Runs the handshake until it is complete. `None` when the client can use no
 /// ticket.
 #[allow(clippy::type_complexity)]
-async fn complete<W, B, N, K, L, S, P, Z, G, O, U>(
-    io: &mut impl LentAccess<Family = W>,
+pub(super) async fn complete<R: TransportProfile, A, W, B, N, K, L, S, P, Z, G, O, U>(
+    _: R,
+    io: &mut A,
     config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
     first: Option<FirstClientHello>,
+    on_hello: impl FnOnce(
+        &mut A,
+        LegacySessionId,
+    ) -> Result<(), <W as ServerTransport<S::Target>>::Error>,
 ) -> Result<Option<TicketIssuance<B, K::Issuing, Z, O>>, Failed<L, S, P, W>>
 where
+    A: LentAccess<Family = W>,
     W: ServerConnection<B, S::Target, SharedServerAlertError<L, S, P>>,
     B: TlsCrypto + Clone,
     N: ParameterChoice<B, S::Target>,
@@ -231,18 +239,21 @@ where
 
     // The first ClientHello, the target, and the parameters.
     let first = match first {
-        Some(first) => first,
-        None => read_first_client_hello(io, limits)
-            .await
-            .map_err(|error| error.map(ServerAlertError::from, W::convert_read_error))?,
+        Some(first) => AcceptedHello::from_first(first, ()),
+        None if R::QUIC => AcceptedHello::from_first(
+            read_first_client_hello(io, limits)
+                .await
+                .map_err(|error| error.map(ServerAlertError::from, W::convert_read_error))?,
+            (),
+        ),
+        None => read_hello(io, limits).await?,
     };
-    let accepted = unless_closed!(
-        io,
-        W,
-        layers.open(AcceptedHello::from_first(first, ()), None)
-    )
-    .map_err(|source| alert(ServerAlertError::Layers { source }))?;
-    let hello = CheckedClientHello::check(accepted)?;
+    let accepted = unless_closed!(io, W, layers.open(first, None))
+        .map_err(|source| alert(ServerAlertError::Layers { source }))?;
+    let hello = CheckedClientHello::<_, R>::check_for(accepted)?;
+    if !R::QUIC {
+        on_hello(io, *hello.client_hello().legacy_session_id()).map_err(transport)?;
+    }
     let selected = unless_closed!(io, W, targets.select(hello.client_hello()))
         .map_err(|source| alert(ServerAlertError::Target { source }))?;
     let outcome = Selection::check(&backend, hello, selected, &choice)
@@ -255,20 +266,20 @@ where
         SelectionOutcome::Retry(request) => {
             let retry = encode_hello_retry_request(&request);
             write_message(io, &retry).await?;
-            let second = read_message(io, limits, None, ReceivedMessageType::ClientHello).await?;
-            let hello = AcceptedHello::decode(second, ())
-                .map_err(|source| alert(ServerAlertError::ClientHello { source }))?;
+            let hello = read_hello(io, limits).await?;
             // The ClientHello as received, before the layers replace it.
-            LegacySessionIdError::check(*hello.client_hello().legacy_session_id()).map_err(
-                |source| HandshakeError::ProtocolViolation {
-                    source: source.into(),
-                },
-            )?;
+            if R::QUIC {
+                LegacySessionIdError::check(*hello.client_hello().legacy_session_id()).map_err(
+                    |source| HandshakeError::ProtocolViolation {
+                        source: source.into(),
+                    },
+                )?;
+            }
             let accepted =
                 unless_closed!(io, W, layers.open(hello, Some(request.hello().accepted())))
                     .map_err(|source| alert(ServerAlertError::Layers { source }))?;
             request
-                .check_retried(&retry, CheckedClientHello::check(accepted)?)
+                .check_retried(&retry, CheckedClientHello::<_, R>::check_for(accepted)?)
                 .map_err(|source| alert(source.into()))?
         }
     };
@@ -310,6 +321,9 @@ where
         )
         .map_err(transport)?;
     let (early, zero_rtt) = match decision {
+        ResumptionDecision::Verified(resumption) if !R::QUIC => {
+            (resumption.without_early_data(), None)
+        }
         ResumptionDecision::Verified(resumption) => {
             let admission = unless_closed!(
                 io,
@@ -374,7 +388,7 @@ where
     move_to(io, CryptoLevel::Handshake)?;
 
     // EncryptedExtensions.
-    let encoded = encode_encrypted_extensions(
+    let encoded = encode_encrypted_extensions::<R>(
         hello.client_hello(),
         resumed,
         selected.application_protocol.as_ref(),
@@ -438,7 +452,11 @@ where
             suite: suite.suite(),
             application_protocol: selected.application_protocol.clone(),
             target: selected.target.clone(),
-            transport_parameters: local.data().clone(),
+            transport_parameters: if R::QUIC {
+                local.data().clone()
+            } else {
+                Bytes::new()
+            },
             scope: resumption_scope,
             authenticated_at,
         })
@@ -465,7 +483,8 @@ where
 /// Moves to 1-RTT, whether or not there are tickets to issue: a client that
 /// sent more at Handshake than its Finished fails here (RFC 9001 §4.1.3). Then
 /// writes the session tickets the policy issues.
-async fn issue_tickets<T, W, B, I, Z, O, V, D, X, F>(
+pub(super) async fn issue_tickets<R: TransportProfile, T, W, B, I, Z, O, V, D, X, F>(
+    _: R,
     io: &mut impl LentAccess<Family = W>,
     issuance: Option<TicketIssuance<B, I, Z, O>>,
 ) -> Result<(), ProjectedError<T, W, V, D, X>>
@@ -535,7 +554,7 @@ where
         let Some(remaining) = remaining(clock.now()) else {
             break;
         };
-        let extensions = match ticket.early_data() {
+        let extensions = match R::QUIC && ticket.early_data() {
             true => vec![NewSessionTicketExtension::EarlyData(MaxEarlyDataSize::QUIC)],
             false => Vec::new(),
         };
@@ -573,8 +592,8 @@ fn certificate_schemes<'a>(
         .unwrap_or(offered)
 }
 
-fn encode_hello_retry_request<C: TlsCrypto + Clone, T, S>(
-    request: &RetryRequest<C, T, S>,
+fn encode_hello_retry_request<C: TlsCrypto + Clone, T, S, R: TransportProfile>(
+    request: &RetryRequest<C, T, S, R>,
 ) -> Bytes {
     let retry = HelloRetryRequest::new(
         ProtocolVersion::TLS_1_2,
@@ -592,8 +611,8 @@ fn encode_hello_retry_request<C: TlsCrypto + Clone, T, S>(
     })
 }
 
-fn encode_server_hello<C: TlsCrypto + Clone, T, S>(
-    early: &ServerEarlySecret<C, T, S>,
+fn encode_server_hello<C: TlsCrypto + Clone, T, S, R: TransportProfile>(
+    early: &ServerEarlySecret<C, T, S, R>,
     random: HelloRandom,
     share: &KeyShare,
 ) -> Bytes {
@@ -626,7 +645,7 @@ fn encode_server_hello<C: TlsCrypto + Clone, T, S>(
     })
 }
 
-fn encode_encrypted_extensions(
+fn encode_encrypted_extensions<R: TransportProfile>(
     hello: &ClientHello<Bytes>,
     resumed: bool,
     application_protocol: Option<&ProtocolName<Bytes>>,
@@ -647,9 +666,11 @@ fn encode_encrypted_extensions(
     if early_data {
         extensions.push(EncryptedExtensionsExtension::EarlyData);
     }
-    extensions.push(EncryptedExtensionsExtension::QuicTransportParameters(
-        local.clone(),
-    ));
+    if R::QUIC {
+        extensions.push(EncryptedExtensionsExtension::QuicTransportParameters(
+            local.clone(),
+        ));
+    }
     let encrypted = EncryptedExtensions::new(extensions)?;
     Ok(encode(encrypted.encoded_len(), |sink| {
         write_encrypted_extensions(sink, &encrypted);
@@ -683,6 +704,18 @@ fn encode(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Bytes {
     let mut encoded = Vec::with_capacity(len);
     write(&mut encoded);
     Bytes::from(encoded)
+}
+
+async fn read_hello<T, W, V, D, X>(
+    io: &mut impl ReceiverAccess<Family = W>,
+    limits: MessageLimits,
+) -> Result<AcceptedHello, ProjectedError<T, W, V, D, X>>
+where
+    W: ServerHandshakeCapability<T>,
+{
+    let message = read_message(io, limits, None, ReceivedMessageType::ClientHello).await?;
+    AcceptedHello::decode(message, ())
+        .map_err(|source| alert(ServerAlertError::ClientHello { source }))
 }
 
 /// Collects one handshake message of the type `expected`.

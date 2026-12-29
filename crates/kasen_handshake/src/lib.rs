@@ -25,6 +25,7 @@ pub mod handshake;
 mod handshake_io;
 pub mod key_log;
 pub mod message;
+pub mod profile;
 pub mod resumption;
 pub mod role;
 pub mod schedule;

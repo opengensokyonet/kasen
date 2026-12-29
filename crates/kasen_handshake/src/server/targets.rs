@@ -22,8 +22,8 @@ pub struct SelectedTarget<T> {
     /// The target.
     pub target: T,
     /// The application protocol: one the ClientHello offers (RFC 7301 §3.2),
-    /// or `None` when it offers none (RFC 9001 §8.1). The handshake checks
-    /// both.
+    /// or `None` when the client offers none or ALPN is disabled. QUIC
+    /// requires a selection whenever the client offers any (RFC 9001 §8.1).
     pub application_protocol: Option<ProtocolName<Bytes>>,
 }
 
@@ -63,7 +63,8 @@ pub trait TargetSelection {
         Self: 'a;
 
     /// Selects the target of `hello` and its application protocol, one that
-    /// `hello` offers.
+    /// `hello` offers. When ALPN is enabled and no offered protocol is
+    /// supported, return a no_application_protocol error (RFC 7301 §3.2).
     fn select<'a>(&'a self, hello: &'a ClientHello<Bytes>) -> Self::Selecting<'a>;
 }
 
@@ -86,7 +87,7 @@ struct SniEntry<T> {
 ///
 /// Each target has the application protocols it serves, most preferred
 /// first. The protocol is the first of them the client offers; a target
-/// with no protocols negotiates none, and the handshake then refuses a
+/// with no protocols negotiates none, and the QUIC handshake then refuses a
 /// client that offers some with no_application_protocol (RFC 9001 §8.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SniTargets<T> {

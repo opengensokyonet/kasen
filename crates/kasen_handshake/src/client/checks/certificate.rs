@@ -15,7 +15,7 @@ use crate::{
     message::{
         HandshakeMessage,
         certificate::{
-            CertificateFormat,
+            CertificateEntry, CertificateFormat,
             codec::{ReadCertificateError, read_certificate},
         },
         certificate_request::{
@@ -236,7 +236,24 @@ impl<C: TlsCrypto + Clone> AwaitingServerCertificate<C> {
     ) -> impl Future<
         Output = Result<AwaitingServerCertificateVerify<C>, VerifyServerCertificateError<V::Error>>,
     > {
-        verify_certificate(self.expecting, false, verifier, message)
+        self.certificate_with_chain(verifier, message, |_| {})
+    }
+
+    /// As [`Self::certificate`], exposing the chain after verification.
+    /// The peer is authenticated only after CertificateVerify and Finished.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifyServerCertificateError`].
+    pub fn certificate_with_chain<V: CertificateVerifier>(
+        self,
+        verifier: &V,
+        message: &HandshakeMessage,
+        chain: impl FnOnce(&[CertificateEntry<Bytes>]),
+    ) -> impl Future<
+        Output = Result<AwaitingServerCertificateVerify<C>, VerifyServerCertificateError<V::Error>>,
+    > {
+        verify_certificate(self.expecting, false, verifier, message, chain)
     }
 }
 
@@ -259,7 +276,24 @@ impl<C: TlsCrypto + Clone> AwaitingServerCertificateAfterRequest<C> {
     ) -> impl Future<
         Output = Result<AwaitingServerCertificateVerify<C>, VerifyServerCertificateError<V::Error>>,
     > {
-        verify_certificate(self.expecting, true, verifier, message)
+        self.certificate_with_chain(verifier, message, |_| {})
+    }
+
+    /// As [`AwaitingServerCertificate::certificate_with_chain`] after
+    /// a CertificateRequest.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifyServerCertificateError`].
+    pub fn certificate_with_chain<V: CertificateVerifier>(
+        self,
+        verifier: &V,
+        message: &HandshakeMessage,
+        chain: impl FnOnce(&[CertificateEntry<Bytes>]),
+    ) -> impl Future<
+        Output = Result<AwaitingServerCertificateVerify<C>, VerifyServerCertificateError<V::Error>>,
+    > {
+        verify_certificate(self.expecting, true, verifier, message, chain)
     }
 }
 
@@ -272,6 +306,7 @@ fn verify_certificate<C: TlsCrypto + Clone, V: CertificateVerifier>(
     certificate_requested: bool,
     verifier: &V,
     message: &HandshakeMessage,
+    chain: impl FnOnce(&[CertificateEntry<Bytes>]),
 ) -> impl Future<
     Output = Result<AwaitingServerCertificateVerify<C>, VerifyServerCertificateError<V::Error>>,
 > {
@@ -301,6 +336,7 @@ fn verify_certificate<C: TlsCrypto + Clone, V: CertificateVerifier>(
             )
             .await
             .map_err(|source| VerifyServerCertificateError::Verify { source })?;
+        chain(certificate.certificates().entries());
         let Expecting { handshake, offered } = expecting;
         Ok(AwaitingServerCertificateVerify {
             expecting: Expecting {

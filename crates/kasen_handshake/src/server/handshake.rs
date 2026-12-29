@@ -1,4 +1,7 @@
-//! The server's handshake as one function.
+//! Server handshakes for QUIC and TLS records.
+//!
+//! [`record_handshake`] runs the TLS record adapter's handshake and returns
+//! any alert to that adapter.
 //!
 //! [`handshake`](fn@handshake) runs from the first ClientHello to the last
 //! session ticket. It takes the connection, an access whose family is a
@@ -14,22 +17,30 @@
 #![allow(missing_docs)]
 
 use crate::{
+    alert::CallsForAlert,
+    clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInput, CryptoLevel, CryptoOutput},
     extension::OpaqueData,
-    handshake::{CryptoReceiveWindow, HandshakeError, ReturnedHandshakeError, RunHandshakeError},
-    message::MessageLimits,
+    handshake::{
+        CryptoReceiveWindow, HandshakeError, ProtocolConfiguration, ReturnedHandshakeError,
+        RunHandshakeError,
+    },
+    key_log::KeyLog,
+    message::{LegacySessionId, MessageLimits},
+    profile::RecordProfile,
     resumption::ResumptionScope,
     schedule::{
         Exporter, HandshakeTrafficSecrets, OneRttReceiveTrafficSecret, OneRttSendTrafficSecret,
         ZeroRttReceiveTrafficSecret,
     },
     server::{
+        choice::ParameterChoice,
         hello::FirstClientHello,
         identity::CertificateSelection,
         layers::HelloLayers,
         targets::{SelectedTarget, TargetSelection},
-        ticket::TicketState,
+        ticket::{Issuing, TicketPolicy, TicketSlot, TicketState},
     },
 };
 use alloc::sync::Arc;
@@ -71,6 +82,10 @@ pub trait ServerTransport<T>: ReceiverFamily {
     /// what the ticket the server resumes with recorded, against which the
     /// connection decides whether 0-RTT is compatible (RFC 9000 §7.4.1,
     /// RFC 9001 §4.6.3).
+    ///
+    /// With [`record_handshake`], `peer` is empty. The adapter supplies
+    /// the resumption scope only. Its transport parameters and early data
+    /// flag are ignored.
     ///
     /// # Errors
     ///
@@ -387,10 +402,10 @@ pub struct ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U> {
     /// The cryptographic backend, a [`TlsCrypto`].
     pub backend: B,
     /// Which cipher suite and group to use, a
-    /// [`ParameterChoice`](crate::server::choice::ParameterChoice).
+    /// [`ParameterChoice`].
     pub choice: N,
     /// The session tickets, a
-    /// [`TicketPolicy`](crate::server::ticket::TicketPolicy).
+    /// [`TicketPolicy`].
     pub tickets: K,
     /// The encrypted layers of the ClientHello, a [`HelloLayers`].
     pub layers: L,
@@ -398,16 +413,16 @@ pub struct ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U> {
     pub targets: S,
     /// The certificate and its key, a [`CertificateSelection`].
     pub identity: P,
-    /// The time, a [`Clock`](crate::clock::Clock).
+    /// The time, a [`Clock`].
     pub clock: Z,
-    /// Receives the secrets, a [`KeyLog`](crate::key_log::KeyLog); `()` for
+    /// Receives the secrets, a [`KeyLog`]; `()` for
     /// none.
     pub key_log: G,
     /// Learns of tickets that could not be issued, a
     /// [`TicketIssueFailureObserver`]; `()` for none.
     pub ticket_issue_failures: O,
     /// Configures the connection for the selected application protocol, a
-    /// [`ProtocolConfiguration`](crate::handshake::ProtocolConfiguration);
+    /// [`ProtocolConfiguration`];
     /// `()` for no change.
     pub protocol_configuration: U,
     /// The fixed choices. The limits also hold for the first ClientHello,
@@ -493,3 +508,53 @@ pub type RunServerHandshakeError<A, G, F, E> = RunHandshakeError<
     F,
     E,
 >;
+
+/// Runs a server handshake over TLS records, including 1-RTT resumption and
+/// ticket issuance. The adapter checks its configuration before calling and
+/// provides the first ClientHello through the input stream. When sharing a
+/// ticket policy with QUIC, the adapter uses a distinct [`ResumptionScope`].
+///
+/// The adapter receives the first opened ClientHello's legacy session ID
+/// through `on_hello` for the compatibility ChangeCipherSpec (RFC 8446
+/// Appendix D.4). The handshake checks both ClientHellos on retry. It
+/// never accepts early data or sends a ticket allowing it.
+///
+/// # Errors
+///
+/// Returns failures directly to the adapter, which sends any required alert.
+/// The connection must be discarded on failure or cancellation.
+#[allow(clippy::type_complexity)]
+pub async fn record_handshake<A, W, B, N, K, L, S, P, Z, G, O, U>(
+    io: &mut A,
+    config: ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, O, U>,
+    on_hello: impl FnOnce(
+        &mut A,
+        LegacySessionId,
+    ) -> Result<(), <W as ServerTransport<S::Target>>::Error>,
+) -> Result<
+    (),
+    HandshakeError<
+        ServerAlertError<L::Error, S::Error, <P::Key as SigningKey>::Error>,
+        <W as ServerTransport<S::Target>>::Error,
+    >,
+>
+where
+    A: LentAccess<Family = W>,
+    W: ServerConnection<B, S::Target, SharedServerAlertError<L, S, P>>,
+    B: TlsCrypto + Clone,
+    N: ParameterChoice<B, S::Target>,
+    K: TicketPolicy<S::Target>,
+    L: HelloLayers,
+    L::Error: CallsForAlert,
+    S: TargetSelection,
+    S::Error: CallsForAlert,
+    S::Target: Clone + PartialEq,
+    P: CertificateSelection<S::Target>,
+    Z: Clock,
+    G: KeyLog,
+    O: TicketIssueFailureObserver<<<K::Issuing as Issuing>::Slot as TicketSlot>::Error>,
+    U: ProtocolConfiguration<W, <W as ServerTransport<S::Target>>::Error>,
+{
+    let issuance = function::complete(RecordProfile, io, config, None, on_hello).await?;
+    function::issue_tickets(RecordProfile, io, issuance).await
+}

@@ -20,11 +20,12 @@ use crate::{
     },
     message::encode,
     message::{
-        HelloRandom, LegacySessionId,
+        HelloRandom,
         client_hello::{
             ClientHello, ClientHelloExtension, InvalidClientHelloError, codec::write_client_hello,
         },
     },
+    profile::{QuicProfile, TransportProfile},
     role::Client,
     schedule::{PskEarlySecret, ResumptionPsk, Transcript, ZeroRttSendTrafficSecret},
     vector::LengthOutOfRangeError,
@@ -123,11 +124,13 @@ pub(super) struct SentPsk<C: TlsCrypto> {
 }
 
 /// What both ClientHellos of a connection keep.
-pub(super) struct Kept<C: TlsCrypto> {
+pub(super) struct Kept<C: TlsCrypto, P: TransportProfile> {
     pub(super) backend: C,
     pub(super) offer: Offer<C>,
     pub(super) offered: Offered,
-    pub(super) transport_parameters: OpaqueData<Bytes>,
+    pub(super) profile: core::marker::PhantomData<P>,
+    pub(super) session_id: P::SessionId,
+    transport_parameters: OpaqueData<Bytes>,
     pub(super) exchanges: Vec<<C as KeyExchange>::Started>,
 }
 
@@ -147,25 +150,25 @@ pub struct EarlyDataOffered {
 }
 
 /// The first ClientHello, to be written.
-pub struct ClientHelloToSend<C: TlsCrypto> {
+pub struct ClientHelloToSend<C: TlsCrypto, P: TransportProfile = QuicProfile> {
     /// The message, with its binder.
     pub encoded: Bytes,
     /// What sending 0-RTT needs, when the hello offers it.
     pub early_data: Option<EarlyDataOffered>,
     /// The record of the offer, which checks the server's reply.
-    pub sent: SentClientHello<C>,
+    pub sent: SentClientHello<C, P>,
 }
 
 /// A client that has made its first ClientHello: what it offered, its key
 /// exchanges and the start of the key schedule. Only
 /// [`check_reply`](Self::check_reply) leads on.
-pub struct SentClientHello<C: TlsCrypto> {
-    pub(super) kept: Kept<C>,
+pub struct SentClientHello<C: TlsCrypto, P: TransportProfile = QuicProfile> {
+    pub(super) kept: Kept<C, P>,
     pub(super) first_hello: Bytes,
     pub(super) psk: Option<SentPsk<C>>,
 }
 
-impl<C: TlsCrypto> SentClientHello<C> {
+impl<C: TlsCrypto, P: TransportProfile> SentClientHello<C, P> {
     /// What the hello offered.
     pub fn offered(&self) -> &Offered {
         &self.kept.offered
@@ -271,6 +274,23 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     input: ClientHelloInput<C>,
     clock: &impl Clock,
 ) -> Result<ClientHelloToSend<C>, ClientHelloError> {
+    client_hello_for(QuicProfile, backend, input, clock, ())
+}
+
+/// Makes the first ClientHello under the given transport profile.
+/// QUIC always sends an empty legacy session ID. TLS records use
+/// `session_id`, ignore QUIC transport parameters and never offer early data.
+///
+/// # Errors
+///
+/// [`ClientHelloError`], as for [`client_hello`].
+pub fn client_hello_for<P: TransportProfile, C: TlsCrypto + Clone>(
+    _: P,
+    backend: C,
+    input: ClientHelloInput<C>,
+    clock: &impl Clock,
+    session_id: P::SessionId,
+) -> Result<ClientHelloToSend<C, P>, ClientHelloError> {
     use client_hello_error::*;
     let ClientHelloInput {
         target,
@@ -300,6 +320,9 @@ pub fn client_hello<C: TlsCrypto + Clone>(
     });
     let zero_rtt_suite = ticket.as_ref().and_then(|offered| {
         let ticket = &offered.ticket;
+        if !P::QUIC || !early_data || !ticket.early_data {
+            return None;
+        }
         let protocol_offered = match (&ticket.application_protocol, &application_protocols) {
             (None, None) => true,
             (Some(protocol), Some(protocols)) => protocols
@@ -308,7 +331,7 @@ pub fn client_hello<C: TlsCrypto + Clone>(
                 .any(|name| name.name().as_ref() == protocol.name().as_ref()),
             _ => false,
         };
-        (early_data && ticket.early_data && protocol_offered)
+        protocol_offered
             .then(|| {
                 offer
                     .suites()
@@ -333,6 +356,8 @@ pub fn client_hello<C: TlsCrypto + Clone>(
         backend,
         offer,
         offered,
+        profile: core::marker::PhantomData,
+        session_id,
         transport_parameters,
         exchanges,
     };
@@ -384,12 +409,12 @@ pub fn client_hello<C: TlsCrypto + Clone>(
 }
 
 /// The extensions common to a full handshake and a resumption attempt.
-fn base_extensions<C>(
+fn base_extensions<P: TransportProfile, C>(
     offer: &Offer<C>,
     target: &ServerTarget,
     protocols: Option<&ProtocolNameList<Bytes>>,
     shares: ClientShares<Bytes>,
-    transport_parameters: OpaqueData<Bytes>,
+    transport_parameters: &OpaqueData<Bytes>,
     cookie: Option<&Cookie<Bytes>>,
 ) -> Vec<ClientHelloExtension<Bytes>> {
     use ClientHelloExtension as X;
@@ -425,7 +450,9 @@ fn base_extensions<C>(
         extensions.push(X::SignedCertificateTimestamp);
     }
     extensions.push(X::KeyShare(shares));
-    extensions.push(X::QuicTransportParameters(transport_parameters));
+    if P::QUIC {
+        extensions.push(X::QuicTransportParameters(transport_parameters.clone()));
+    }
     if let Some(cookie) = cookie {
         extensions.push(X::Cookie(cookie.clone()));
     }
@@ -439,7 +466,7 @@ fn base_extensions<C>(
     extensions
 }
 
-impl<C: TlsCrypto> Kept<C> {
+impl<C: TlsCrypto, P: TransportProfile> Kept<C, P> {
     /// The ClientHello with the key shares held, the `cookie` of a
     /// HelloRetryRequest, and, for `psk`, the identity of its ticket with a
     /// binder of zeros, as long as its hash, for the caller to fill in, and
@@ -486,12 +513,12 @@ impl<C: TlsCrypto> Kept<C> {
                 }
             }
         })?;
-        let mut extensions = base_extensions(
+        let mut extensions = base_extensions::<P, C>(
             &self.offer,
             &self.offered.target,
             self.offered.application_protocols.as_ref(),
             shares,
-            self.transport_parameters.clone(),
+            &self.transport_parameters,
             cookie,
         );
         if let Some((OfferedTicket { ticket, hash }, early_data)) = psk {
@@ -511,7 +538,7 @@ impl<C: TlsCrypto> Kept<C> {
         ClientHello::new(
             ProtocolVersion::TLS_1_2,
             self.offered.random,
-            LegacySessionId::EMPTY,
+            P::session_id(self.session_id),
             suites,
             extensions,
         )

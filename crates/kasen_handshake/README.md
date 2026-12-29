@@ -1,12 +1,18 @@
 # kasen_handshake
 
 TLS 1.3 handshake messages, extensions, key schedule and handshakes for
-QUIC.
+QUIC and TLS record streams.
 
-The baseline is TLS 1.3 ([RFC 9846]) as QUIC version 1 uses it
+The default [`profile::QuicProfile`] implements TLS 1.3 ([RFC 9846]) as QUIC version 1 uses it
 ([RFC 9001]): handshake messages travel in CRYPTO frames, without the
 TLS record layer, and the handshake hands traffic secrets to QUIC packet
 protection.
+
+[`profile::RecordProfile`] selects the record transport rules. The
+`kasen_record` crate supplies record framing, protection, alerts and the
+authenticated application stream. Its client and server use the same
+authentication and ticket policies as the QUIC handshake. The two
+transports need distinct resumption scopes.
 
 It builds without the standard library, with `alloc`. The default `std`
 feature adds `clock::SystemClock`, which reads the system's clock, and turns
@@ -49,7 +55,7 @@ extension types, the handshake types, the alert descriptions and the
 protocol versions. The handshake messages, each with its extensions, are
 ClientHello, ServerHello and HelloRetryRequest, EncryptedExtensions,
 CertificateRequest, Certificate with X.509 certificates or a raw public key,
-CertificateVerify, Finished, NewSessionTicket, and the message_hash message of
+CertificateVerify, Finished, NewSessionTicket, KeyUpdate, and the message_hash message of
 the transcript.
 
 A whole handshake message is collected from the bytes of an encryption level,

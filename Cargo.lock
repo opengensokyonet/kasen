@@ -189,6 +189,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasen_record"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "kasen_handshake",
+ "nitori_call",
+ "nitori_crypto",
+ "nitori_crypto_aws_lc",
+ "nitori_io",
+ "nitori_sync",
+ "rustls",
+ "snafu",
+ "time",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -25,6 +25,7 @@ use crate::{
             codec::{ReadServerHelloMessageError, read_server_hello_message},
         },
     },
+    profile::{QuicProfile, TransportProfile},
     role::Client,
     schedule::{
         HandshakeSecret, HandshakeTrafficSecrets, PskEarlySecret, Transcript, UnofferedPskError,
@@ -232,26 +233,27 @@ pub struct ServerHelloRead {
 }
 
 /// The server's first reply, checked.
-pub enum ServerReply<C: TlsCrypto> {
+pub enum ServerReply<C: TlsCrypto, P: TransportProfile = QuicProfile> {
     /// A ServerHello.
-    ServerHello(AcceptedServerHello<C>),
+    ServerHello(AcceptedServerHello<C, P>),
     /// A HelloRetryRequest, which also rejects offered 0-RTT: the client
     /// stops sending it (RFC 9001 §4.6.2, §5.6).
-    HelloRetryRequest(CheckedHelloRetryRequest<C>),
+    HelloRetryRequest(CheckedHelloRetryRequest<C, P>),
 }
 
 /// A checked ServerHello: the Handshake traffic secrets, and what checks
 /// the server's next message.
-pub struct AcceptedServerHello<C: TlsCrypto> {
+pub struct AcceptedServerHello<C: TlsCrypto, P: TransportProfile = QuicProfile> {
     /// The AEAD and the Handshake traffic secrets.
     pub keys: ServerHelloRead,
     /// What checks EncryptedExtensions.
-    pub checked: CheckedServerHello<C>,
+    pub checked: CheckedServerHello<C, P>,
 }
 
 /// The handshake after a checked ServerHello. Only
 /// [`check_encrypted_extensions`](Self::check_encrypted_extensions) leads on.
-pub struct CheckedServerHello<C: TlsCrypto> {
+pub struct CheckedServerHello<C: TlsCrypto, P: TransportProfile = QuicProfile> {
+    pub(super) profile: core::marker::PhantomData<P>,
     pub(super) offered: Offered,
     pub(super) suite: SupportedSuite<C>,
     /// Of the ticket, exactly when the server selected its PSK.
@@ -260,7 +262,7 @@ pub struct CheckedServerHello<C: TlsCrypto> {
     pub(super) handshake: HandshakeSecret<Client, C>,
 }
 
-impl<C: TlsCrypto> CheckedServerHello<C> {
+impl<C: TlsCrypto, P: TransportProfile> CheckedServerHello<C, P> {
     /// What the hello the server answered offered.
     pub fn offered(&self) -> &Offered {
         &self.offered
@@ -274,8 +276,8 @@ impl<C: TlsCrypto> CheckedServerHello<C> {
 
 /// A checked HelloRetryRequest. Only
 /// [`client_hello`](Self::client_hello) leads on.
-pub struct CheckedHelloRetryRequest<C: TlsCrypto> {
-    kept: Kept<C>,
+pub struct CheckedHelloRetryRequest<C: TlsCrypto, P: TransportProfile = QuicProfile> {
+    kept: Kept<C, P>,
     /// The ticket of the first ClientHello.
     ticket: Option<OfferedTicket<C>>,
     suite: SupportedSuite<C>,
@@ -308,25 +310,25 @@ enum RetryChain<C: TlsCrypto> {
 }
 
 /// The second ClientHello, to be written.
-pub struct RetryClientHelloToSend<C: TlsCrypto> {
+pub struct RetryClientHelloToSend<C: TlsCrypto, P: TransportProfile = QuicProfile> {
     /// The message, with its binder.
     pub encoded: Bytes,
     /// The record of the offer, which checks the server's reply.
-    pub sent: SentRetryClientHello<C>,
+    pub sent: SentRetryClientHello<C, P>,
 }
 
 /// A client that has made its second ClientHello. Only
 /// [`check_server_hello`](Self::check_server_hello) leads on; it accepts no
 /// further HelloRetryRequest.
-pub struct SentRetryClientHello<C: TlsCrypto> {
-    kept: Kept<C>,
+pub struct SentRetryClientHello<C: TlsCrypto, P: TransportProfile = QuicProfile> {
+    kept: Kept<C, P>,
     chain: RetryChain<C>,
     retry_suite: CipherSuite,
     /// Whether the first ClientHello offered 0-RTT.
     early_withdrawn: bool,
 }
 
-impl<C: TlsCrypto> SentRetryClientHello<C> {
+impl<C: TlsCrypto, P: TransportProfile> SentRetryClientHello<C, P> {
     /// What the hello offered.
     pub fn offered(&self) -> &Offered {
         &self.kept.offered
@@ -334,8 +336,8 @@ impl<C: TlsCrypto> SentRetryClientHello<C> {
 }
 
 /// The suite of a hello field set that matches what was offered.
-fn check_fields<C: TlsCrypto>(
-    kept: &Kept<C>,
+fn check_fields<C: TlsCrypto, P: TransportProfile>(
+    kept: &Kept<C, P>,
     version: Option<ProtocolVersion>,
     extensions: impl IntoIterator<Item = ExtensionType>,
     allowed_extra: Option<ExtensionType>,
@@ -347,7 +349,7 @@ fn check_fields<C: TlsCrypto>(
         return VersionSnafu { version }.fail();
     }
     check_extensions(extensions, kept.offered.extensions(), allowed_extra)?;
-    if echo != &LegacySessionId::EMPTY {
+    if echo != &P::session_id(kept.session_id) {
         return SessionIdEchoSnafu.fail();
     }
     kept.offer
@@ -358,8 +360,8 @@ fn check_fields<C: TlsCrypto>(
         .ok_or(HelloFieldError::UnofferedSuite { suite })
 }
 
-fn check_server_fields<C: TlsCrypto>(
-    kept: &Kept<C>,
+fn check_server_fields<C: TlsCrypto, P: TransportProfile>(
+    kept: &Kept<C, P>,
     server_hello: &ServerHello<Bytes>,
 ) -> Result<SupportedSuite<C>, HelloFieldError> {
     check_fields(
@@ -395,13 +397,13 @@ enum ServerHelloChain<C: TlsCrypto> {
 }
 
 /// Completes the key exchange and derives the Handshake Secret.
-fn accept<C: TlsCrypto + Clone>(
-    mut kept: Kept<C>,
+fn accept<C: TlsCrypto + Clone, P: TransportProfile>(
+    mut kept: Kept<C, P>,
     server_hello: &ServerHello<Bytes>,
     encoded: &[u8],
     suite: SupportedSuite<C>,
     chain: ServerHelloChain<C>,
-) -> Result<AcceptedServerHello<C>, ServerHelloError> {
+) -> Result<AcceptedServerHello<C, P>, ServerHelloError> {
     use server_hello_error::*;
     let selected_psk = server_hello.pre_shared_key();
     let Some(server_share) = server_hello.key_share() else {
@@ -483,6 +485,7 @@ fn accept<C: TlsCrypto + Clone>(
             secrets,
         },
         checked: CheckedServerHello {
+            profile: kept.profile,
             offered: kept.offered,
             suite,
             resumption,
@@ -504,10 +507,10 @@ fn early_offer<C>(offered: &OfferedTicket<C>, early_data: bool) -> EarlyOffer {
     }
 }
 
-impl<C: TlsCrypto + Clone> SentClientHello<C> {
+impl<C: TlsCrypto + Clone, P: TransportProfile> SentClientHello<C, P> {
     /// Checks the server's reply to the first ClientHello.
     ///
-    /// A ServerHello must select TLS 1.3, echo the empty session ID, carry
+    /// A ServerHello must select TLS 1.3, echo the offered session ID, carry
     /// only offered extensions, select an offered suite, share a group the
     /// client shared, and select only the offered PSK with a suite of its
     /// hash. A HelloRetryRequest must pass the same checks of the fields it
@@ -521,7 +524,7 @@ impl<C: TlsCrypto + Clone> SentClientHello<C> {
     pub fn check_reply(
         self,
         message: &HandshakeMessage,
-    ) -> Result<ServerReply<C>, CheckReplyError> {
+    ) -> Result<ServerReply<C, P>, CheckReplyError> {
         use check_reply_error::*;
         let reply = read_server_hello_message(&mut message.encoded().clone()).context(ReadSnafu)?;
         let Self {
@@ -553,13 +556,13 @@ impl<C: TlsCrypto + Clone> SentClientHello<C> {
     }
 }
 
-fn check_retry<C: TlsCrypto + Clone>(
-    mut kept: Kept<C>,
+fn check_retry<C: TlsCrypto + Clone, P: TransportProfile>(
+    mut kept: Kept<C, P>,
     psk: Option<SentPsk<C>>,
     retry: &HelloRetryRequest<Bytes>,
     first_hello: &[u8],
     message: &HandshakeMessage,
-) -> Result<CheckedHelloRetryRequest<C>, RetryRequestError> {
+) -> Result<CheckedHelloRetryRequest<C, P>, RetryRequestError> {
     let version = retry
         .extensions()
         .iter()
@@ -615,7 +618,7 @@ fn check_retry<C: TlsCrypto + Clone>(
     })
 }
 
-impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
+impl<C: TlsCrypto + Clone, P: TransportProfile> CheckedHelloRetryRequest<C, P> {
     /// The cipher suite the server selected.
     pub fn cipher_suite(&self) -> CipherSuite {
         self.suite.suite()
@@ -649,7 +652,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
     pub fn client_hello(
         self,
         clock: &impl Clock,
-    ) -> Result<RetryClientHelloToSend<C>, ClientHelloError> {
+    ) -> Result<RetryClientHelloToSend<C, P>, ClientHelloError> {
         let Self {
             mut kept,
             ticket,
@@ -702,7 +705,7 @@ impl<C: TlsCrypto + Clone> CheckedHelloRetryRequest<C> {
     }
 }
 
-impl<C: TlsCrypto + Clone> SentRetryClientHello<C> {
+impl<C: TlsCrypto + Clone, P: TransportProfile> SentRetryClientHello<C, P> {
     /// Checks the server's reply to the second ClientHello: a ServerHello,
     /// with the checks of [`SentClientHello::check_reply`] against this hello,
     /// and the suite of the HelloRetryRequest.
@@ -713,7 +716,7 @@ impl<C: TlsCrypto + Clone> SentRetryClientHello<C> {
     pub fn check_server_hello(
         self,
         message: &HandshakeMessage,
-    ) -> Result<AcceptedServerHello<C>, CheckRetriedServerHelloError> {
+    ) -> Result<AcceptedServerHello<C, P>, CheckRetriedServerHelloError> {
         use check_retried_error::*;
         let reply = read_server_hello_message(&mut message.encoded().clone()).context(ReadSnafu)?;
         let ServerHelloMessage::ServerHello(server_hello) = reply else {

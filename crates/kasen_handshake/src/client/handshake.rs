@@ -8,8 +8,9 @@
 //! verifier and the server to connect to. See
 //! [`handshake`](crate::handshake) for how it fails.
 //!
-//! [`check_configuration`] is the check it makes before anything else, for a
-//! handshake function written outside the crate.
+//! [`record_handshake`] stops after the client's Finished, returning a
+//! [`TicketReception`] to the record layer for post-handshake messages.
+//! [`check_configuration`] prepares the offer before either handshake.
 
 // The items `#[capability]` generates have no documentation comments; the
 // traits describe their methods.
@@ -51,7 +52,7 @@ mod alerts;
 mod function;
 
 pub use alerts::ClientAlertError;
-pub use function::handshake;
+pub use function::{RecordHandshakeCompleted, TicketReception, handshake, record_handshake};
 
 /// The connection's side of the transport parameters, as a client's
 /// handshake asks for it.

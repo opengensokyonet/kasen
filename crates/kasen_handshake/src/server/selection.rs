@@ -20,6 +20,7 @@ use crate::{
     cipher_suite::SupportedSuite,
     crypto::TlsCrypto,
     extension::{key_share::KeyShareEntry, pre_shared_key::PskIndex},
+    profile::{QuicProfile, TransportProfile},
     role::Server,
     schedule::{EarlySecret, HandshakeSecret, HandshakeTrafficSecrets, PskEarlySecret, Transcript},
     server::{
@@ -36,13 +37,13 @@ use snafu::{ResultExt, Snafu};
 /// ClientHello offers, with the ClientHello that carries the client's share
 /// of the group.
 ///
-/// `C` is the backend, `T` the type of the target and `S` the state of the
-/// layers.
-pub struct Selection<C: TlsCrypto, T, S = ()> {
+/// `C` is the backend, `T` the type of the target, `S` the state of the
+/// layers and `R` the transport profile of the ClientHello.
+pub struct Selection<C: TlsCrypto, T, S = (), R = QuicProfile> {
     // invariant: `hello` has a key share of `group`, and offers `suite`,
     // `group` and the application protocol of `selected`; `transcript`
     // hashes with the hash of `suite` and holds what precedes `hello`.
-    hello: CheckedClientHello<S>,
+    hello: CheckedClientHello<S, R>,
     selected: SelectedTarget<T>,
     suite: SupportedSuite<C>,
     group: Supported<C, NamedGroup>,
@@ -52,29 +53,29 @@ pub struct Selection<C: TlsCrypto, T, S = ()> {
 
 /// What [`Selection::check`] finds.
 #[allow(clippy::large_enum_variant)]
-pub enum SelectionOutcome<C: TlsCrypto, T, S = ()> {
+pub enum SelectionOutcome<C: TlsCrypto, T, S = (), R = QuicProfile> {
     /// The handshake goes on with the ServerHello.
-    Selected(Selection<C, T, S>),
+    Selected(Selection<C, T, S, R>),
     /// The client sent no key share of the chosen group: the server sends a
     /// HelloRetryRequest.
-    Retry(RetryRequest<C, T, S>),
+    Retry(RetryRequest<C, T, S, R>),
 }
 
-impl<C: TlsCrypto + Clone, T, S> Selection<C, T, S> {
+impl<C: TlsCrypto + Clone, T, S, R: TransportProfile> Selection<C, T, S, R> {
     /// Chooses the suite and group for `hello` with `choice`, and checks
     /// that the client offers them (RFC 9846 §4.2.1) and the application
-    /// protocol of `selected` (RFC 7301 §3.2), which has one whenever the
-    /// client offers any (RFC 9001 §8.1).
+    /// protocol of `selected` (RFC 7301 §3.2). QUIC requires a selection
+    /// whenever the client offers any (RFC 9001 §8.1).
     ///
     /// # Errors
     ///
     /// [`SelectionError`].
     pub fn check<N: ParameterChoice<C, T>>(
         backend: &C,
-        hello: CheckedClientHello<S>,
+        hello: CheckedClientHello<S, R>,
         selected: SelectedTarget<T>,
         choice: &N,
-    ) -> Result<SelectionOutcome<C, T, S>, SelectionError> {
+    ) -> Result<SelectionOutcome<C, T, S, R>, SelectionError> {
         use selection_error::*;
         NoApplicationProtocolError::check(&selected, &hello)?;
         if !selected.protocol_offered(hello.client_hello()) {
@@ -116,7 +117,7 @@ impl<C: TlsCrypto + Clone, T, S> Selection<C, T, S> {
     }
 
     /// Goes on without a PSK: the server authenticates with a certificate.
-    pub fn without_psk(self) -> ServerEarlySecret<C, T, S> {
+    pub fn without_psk(self) -> ServerEarlySecret<C, T, S, R> {
         let early = self.transcript_with_hello().early_secret();
         ServerEarlySecret {
             early: Early::Plain(early),
@@ -140,7 +141,7 @@ impl<C: TlsCrypto + Clone, T, S> Selection<C, T, S> {
         self,
         early: PskEarlySecret<Server, C>,
         index: PskIndex,
-    ) -> ServerEarlySecret<C, T, S> {
+    ) -> ServerEarlySecret<C, T, S, R> {
         ServerEarlySecret {
             early: Early::Psk { early, index },
             selection: self,
@@ -148,14 +149,14 @@ impl<C: TlsCrypto + Clone, T, S> Selection<C, T, S> {
     }
 }
 
-impl<C: TlsCrypto, T, S> Selection<C, T, S> {
+impl<C: TlsCrypto, T, S, R: TransportProfile> Selection<C, T, S, R> {
     /// The ClientHello the handshake continues with.
     ///
     /// The target was selected from the first ClientHello. After a
-    /// HelloRetryRequest this is the second one, of which only the suite,
-    /// the group, the key share and the application protocol are compared
-    /// with the first; its `server_name` may name something else.
-    pub fn hello(&self) -> &CheckedClientHello<S> {
+    /// HelloRetryRequest this is the second hello. Its selected parameters
+    /// and legacy session ID are checked against the first hello, but its
+    /// `server_name` may name something else.
+    pub fn hello(&self) -> &CheckedClientHello<S, R> {
         &self.hello
     }
 
@@ -195,8 +196,8 @@ impl<C: TlsCrypto, T, S> Selection<C, T, S> {
 ///
 /// The server's side of the key exchange comes from here, so there is none
 /// before the server has settled whether it resumes.
-pub struct ServerEarlySecret<C: TlsCrypto, T, S = ()> {
-    selection: Selection<C, T, S>,
+pub struct ServerEarlySecret<C: TlsCrypto, T, S = (), R = QuicProfile> {
+    selection: Selection<C, T, S, R>,
     early: Early<C>,
 }
 
@@ -211,22 +212,22 @@ enum Early<C: TlsCrypto> {
 
 /// What [`ServerEarlySecret::server_hello`] gives: the Handshake Secret and
 /// what the rest of the server's flight needs of the [`Selection`].
-pub struct ServerHelloSecrets<C: TlsCrypto, T, S = ()> {
+pub struct ServerHelloSecrets<C: TlsCrypto, T, S = (), R = QuicProfile> {
     /// The Handshake Secret.
     pub handshake: HandshakeSecret<Server, C>,
     /// The Handshake traffic secrets.
     pub traffic: HandshakeTrafficSecrets,
     /// The ClientHello the handshake continues with.
-    pub hello: CheckedClientHello<S>,
+    pub hello: CheckedClientHello<S, R>,
     /// The target and application protocol.
     pub selected: SelectedTarget<T>,
     /// The cipher suite.
     pub suite: SupportedSuite<C>,
 }
 
-impl<C: TlsCrypto + Clone, T, S> ServerEarlySecret<C, T, S> {
+impl<C: TlsCrypto + Clone, T, S, R: TransportProfile> ServerEarlySecret<C, T, S, R> {
     /// The selection, for the ServerHello.
-    pub fn selection(&self) -> &Selection<C, T, S> {
+    pub fn selection(&self) -> &Selection<C, T, S, R> {
         &self.selection
     }
 
@@ -260,7 +261,7 @@ impl<C: TlsCrypto + Clone, T, S> ServerEarlySecret<C, T, S> {
         self,
         agreement: ServerKeyAgreement,
         server_hello: &[u8],
-    ) -> ServerHelloSecrets<C, T, S> {
+    ) -> ServerHelloSecrets<C, T, S, R> {
         let shared = agreement.into_shared();
         let (handshake, traffic) = match self.early {
             Early::Plain(early) => early.server_hello(shared, server_hello),
@@ -303,8 +304,8 @@ impl ServerKeyAgreement {
 
 /// A selection that waits for the client's share of the group: the server
 /// sends a HelloRetryRequest with the suite and group of this value.
-pub struct RetryRequest<C: TlsCrypto, T, S = ()> {
-    hello: CheckedClientHello<S>,
+pub struct RetryRequest<C: TlsCrypto, T, S = (), R = QuicProfile> {
+    hello: CheckedClientHello<S, R>,
     selected: SelectedTarget<T>,
     suite: SupportedSuite<C>,
     group: Supported<C, NamedGroup>,
@@ -312,9 +313,9 @@ pub struct RetryRequest<C: TlsCrypto, T, S = ()> {
     transcript: Transcript<Server, C>,
 }
 
-impl<C: TlsCrypto + Clone, T, S> RetryRequest<C, T, S> {
+impl<C: TlsCrypto + Clone, T, S, R: TransportProfile> RetryRequest<C, T, S, R> {
     /// The first ClientHello.
-    pub fn hello(&self) -> &CheckedClientHello<S> {
+    pub fn hello(&self) -> &CheckedClientHello<S, R> {
         &self.hello
     }
 
@@ -342,8 +343,9 @@ impl<C: TlsCrypto + Clone, T, S> RetryRequest<C, T, S> {
     /// of the selection holds the message_hash of the first ClientHello and
     /// that message (RFC 9846 §4.1).
     ///
-    /// The other fields are not compared; the target stays the one selected
-    /// from the first ClientHello.
+    /// The session ID must be unchanged. On record streams a retried
+    /// hello must omit early_data (RFC 8446 §4.1.2). The target stays
+    /// the one selected from the first ClientHello.
     ///
     /// # Errors
     ///
@@ -351,9 +353,17 @@ impl<C: TlsCrypto + Clone, T, S> RetryRequest<C, T, S> {
     pub fn check_retried(
         self,
         hello_retry_request: &[u8],
-        second: CheckedClientHello<S>,
-    ) -> Result<Selection<C, T, S>, RetryError> {
+        second: CheckedClientHello<S, R>,
+    ) -> Result<Selection<C, T, S, R>, RetryError> {
         use retry_error::*;
+        if self.hello.client_hello().legacy_session_id()
+            != second.client_hello().legacy_session_id()
+        {
+            return SessionIdSnafu.fail();
+        }
+        if !R::QUIC && second.offers_early_data() {
+            return EarlyDataSnafu.fail();
+        }
         let offer = second.offer();
         if !offer.cipher_suites().contains(&self.suite.suite()) {
             return SuiteWithdrawnSnafu.fail();
@@ -387,15 +397,15 @@ impl<C: TlsCrypto + Clone, T, S> RetryRequest<C, T, S> {
 pub struct NoApplicationProtocolError;
 
 impl NoApplicationProtocolError {
-    fn check<T, S>(
+    fn check<T, S, R: TransportProfile>(
         selected: &SelectedTarget<T>,
-        hello: &CheckedClientHello<S>,
+        hello: &CheckedClientHello<S, R>,
     ) -> Result<(), Self> {
         let offered = hello
             .client_hello()
             .application_layer_protocol_negotiation()
             .is_some();
-        if offered && selected.application_protocol.is_none() {
+        if R::QUIC && offered && selected.application_protocol.is_none() {
             return Err(Self);
         }
         Ok(())
@@ -456,6 +466,12 @@ impl SelectionError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module(retry_error))]
 pub enum RetryError {
+    /// The legacy session ID must match the first ClientHello.
+    #[snafu(display("second ClientHello changed legacy_session_id"))]
+    SessionId,
+    /// A retry precludes early data on a TLS record stream.
+    #[snafu(display("second ClientHello offered early data"))]
+    EarlyData,
     /// The suite of the HelloRetryRequest is no longer offered.
     #[snafu(display("second ClientHello withdrew the chosen suite"))]
     SuiteWithdrawn,
@@ -482,7 +498,9 @@ impl RetryError {
     pub const fn alert(self) -> AlertDescription {
         match self {
             Self::NoApplicationProtocol { source } => source.alert(),
-            Self::SuiteWithdrawn
+            Self::SessionId
+            | Self::EarlyData
+            | Self::SuiteWithdrawn
             | Self::GroupWithdrawn
             | Self::KeyShare
             | Self::ProtocolWithdrawn => AlertDescription::ILLEGAL_PARAMETER,

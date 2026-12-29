@@ -16,7 +16,7 @@ use crate::{
     clock::{Clock, elapsed},
     crypto::TlsCrypto,
     extension::pre_shared_key::PskIndex,
-    message::client_hello::ClientHelloExtension,
+    profile::{QuicProfile, TransportProfile},
     resumption::ResumptionScope,
     role::Server,
     schedule::{BinderMismatchError, PskEarlySecret, ResumptionPsk, ZeroRttReceiveTrafficSecret},
@@ -36,10 +36,10 @@ use time::UtcDateTime;
 ///
 /// `C` is the backend, `T` the type of the target, `S` the state of the
 /// layers and `O` the opened ticket.
-pub struct VerifiedResumption<C: TlsCrypto, T, S, O> {
+pub struct VerifiedResumption<C: TlsCrypto, T, S, O, R = QuicProfile> {
     // invariant: the ClientHello of `selection` has a PSK identity at `index`
     // and its `pre_shared_key` last.
-    selection: Selection<C, T, S>,
+    selection: Selection<C, T, S, R>,
     early: PskEarlySecret<Server, C>,
     index: PskIndex,
     opened: O,
@@ -52,14 +52,14 @@ pub struct VerifiedResumption<C: TlsCrypto, T, S, O> {
 
 /// What [`VerifiedResumption::verify`] decides.
 #[allow(clippy::large_enum_variant)]
-pub enum ResumptionDecision<C: TlsCrypto, T, S, O> {
+pub enum ResumptionDecision<C: TlsCrypto, T, S, O, R = QuicProfile> {
     /// The server resumes with the ticket.
-    Verified(VerifiedResumption<C, T, S, O>),
+    Verified(VerifiedResumption<C, T, S, O, R>),
     /// The server authenticates with a certificate.
     Declined {
         /// The selection to go on with, through
         /// [`Selection::without_psk`].
-        selection: Selection<C, T, S>,
+        selection: Selection<C, T, S, R>,
         /// Why the server does not resume.
         reason: DeclineReason,
     },
@@ -83,9 +83,9 @@ pub enum DeclineReason {
     ScopeMismatch,
 }
 
-impl<C: TlsCrypto, T, S, O: Opened<T>> ResumptionDecision<C, T, S, O> {
+impl<C: TlsCrypto, T, S, O: Opened<T>, R: TransportProfile> ResumptionDecision<C, T, S, O, R> {
     /// The selection, for the connection to negotiate against.
-    pub fn selection(&self) -> &Selection<C, T, S> {
+    pub fn selection(&self) -> &Selection<C, T, S, R> {
         match self {
             Self::Verified(resumption) => &resumption.selection,
             Self::Declined { selection, .. } => selection,
@@ -102,7 +102,7 @@ impl<C: TlsCrypto, T, S, O: Opened<T>> ResumptionDecision<C, T, S, O> {
     }
 }
 
-impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
+impl<C: TlsCrypto + Clone, T, S, O, R: TransportProfile> VerifiedResumption<C, T, S, O, R> {
     /// Checks the [`OpenedTicket`] returned by the ticket policy, including
     /// the binder at its identity index over the transcript of `selection`.
     ///
@@ -116,12 +116,12 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
     /// then: `selection` is gone.
     pub fn verify<K: Clock + ?Sized>(
         backend: &C,
-        selection: Selection<C, T, S>,
+        selection: Selection<C, T, S, R>,
         ticket: Option<OpenedTicket<O>>,
         scope: &ResumptionScope,
         max_resumption_lifetime: Option<Duration>,
         clock: &K,
-    ) -> Result<ResumptionDecision<C, T, S, O>, ResumptionError>
+    ) -> Result<ResumptionDecision<C, T, S, O, R>, ResumptionError>
     where
         T: PartialEq,
         O: Opened<T>,
@@ -188,7 +188,7 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
     }
 
     /// The selection the ticket is checked against.
-    pub fn selection(&self) -> &Selection<C, T, S> {
+    pub fn selection(&self) -> &Selection<C, T, S, R> {
         &self.selection
     }
 
@@ -202,11 +202,11 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
     }
 
     /// Resumes without 0-RTT.
-    pub fn without_early_data(self) -> ServerEarlySecret<C, T, S> {
+    pub fn without_early_data(self) -> ServerEarlySecret<C, T, S, R> {
         self.selection.with_psk(self.early, self.index)
     }
 
-    /// Resumes, and admits 0-RTT when all of these hold: no
+    /// Resumes, and on QUIC admits 0-RTT when all of these hold: no
     /// HelloRetryRequest was sent (RFC 9846 §4.3.10), the ticket is the
     /// first identity and the ClientHello has `early_data` (§4.3.10), the
     /// ticket allows it, its suite and application protocol are those of
@@ -219,7 +219,7 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
         negotiated: &Negotiated,
         clock: &K,
         tolerance: Duration,
-    ) -> impl Future<Output = EarlyDataAdmission<C, T, S>> + use<C, T, S, O, K>
+    ) -> impl Future<Output = EarlyDataAdmission<C, T, S, R>> + use<C, T, S, O, K, R>
     where
         O: Opened<T>,
     {
@@ -234,14 +234,10 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
         } = self;
         let suite = selection.suite();
         let state = opened.state();
-        let allowed = !selection.retried()
+        let allowed = R::QUIC
+            && !selection.retried()
             && index == PskIndex::new(0)
-            && selection
-                .hello()
-                .client_hello()
-                .extensions()
-                .iter()
-                .any(|extension| matches!(extension, ClientHelloExtension::EarlyData))
+            && selection.hello().offers_early_data()
             && state.early_data
             && state.resumable.suite == suite.suite()
             && state.resumable.application_protocol == selection.selected().application_protocol
@@ -267,9 +263,9 @@ impl<C: TlsCrypto + Clone, T, S, O> VerifiedResumption<C, T, S, O> {
 }
 
 /// What [`VerifiedResumption::admit_early_data`] decides.
-pub struct EarlyDataAdmission<C: TlsCrypto, T, S = ()> {
+pub struct EarlyDataAdmission<C: TlsCrypto, T, S = (), R = QuicProfile> {
     /// The Early Secret the handshake continues with.
-    pub secret: ServerEarlySecret<C, T, S>,
+    pub secret: ServerEarlySecret<C, T, S, R>,
     /// The 0-RTT secret, `None` when 0-RTT is not admitted.
     pub zero_rtt: Option<ZeroRttReceiveTrafficSecret>,
 }

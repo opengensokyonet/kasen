@@ -21,6 +21,7 @@ use crate::{
             codec::{ReadEncryptedExtensionsError, read_encrypted_extensions},
         },
     },
+    profile::TransportProfile,
     role::Client,
     schedule::{Authenticated, Authentication, HandshakeSecret},
     verify::SubjectPublicKey,
@@ -123,7 +124,7 @@ pub struct EncryptedExtensionsParts<C: TlsCrypto> {
     /// rejected.
     pub early_data: EarlyDataOutcome,
     /// The server's `quic_transport_parameters`, for the connection to check
-    /// (RFC 9000 §7.3).
+    /// (RFC 9000 §7.3). Empty for TLS over a record layer.
     pub peer_transport_parameters: Bytes,
 }
 
@@ -185,11 +186,12 @@ impl<C: TlsCrypto + Clone> CheckedEncryptedExtensions<C> {
     }
 }
 
-impl<C: TlsCrypto + Clone> CheckedServerHello<C> {
+impl<C: TlsCrypto + Clone, P: TransportProfile> CheckedServerHello<C, P> {
     /// Checks EncryptedExtensions and adds it to the transcript.
     ///
-    /// Only offered extensions; the transport parameters present; an
-    /// application protocol exactly when offered, one of those offered; and
+    /// Only offered extensions, an application protocol selected from those
+    /// offered (mandatory for QUIC when offered), QUIC transport parameters
+    /// present for QUIC only, and
     /// 0-RTT accepted only when the hello the server answered offers it, the
     /// server selected the first PSK, and the suite and the protocol are the
     /// ticket's.
@@ -203,6 +205,7 @@ impl<C: TlsCrypto + Clone> CheckedServerHello<C> {
     ) -> Result<CheckedEncryptedExtensions<C>, CheckEncryptedExtensionsError> {
         use encrypted_extensions_error::*;
         let Self {
+            profile: _,
             offered,
             suite,
             resumption,
@@ -219,11 +222,17 @@ impl<C: TlsCrypto + Clone> CheckedServerHello<C> {
             offered.extensions(),
             None,
         )?;
-        let peer_transport_parameters = Bytes::copy_from_slice(
-            extensions
-                .quic_transport_parameters()
-                .ok_or(CheckEncryptedExtensionsError::MissingTransportParameters)?,
-        );
+        // Both ClientHellos carry this extension exactly for QUIC. An
+        // unsolicited response was already rejected by check_extensions.
+        let peer_transport_parameters = if P::QUIC {
+            Bytes::copy_from_slice(
+                extensions
+                    .quic_transport_parameters()
+                    .ok_or(CheckEncryptedExtensionsError::MissingTransportParameters)?,
+            )
+        } else {
+            Bytes::new()
+        };
         let selected = extensions
             .extensions()
             .iter()
@@ -234,7 +243,10 @@ impl<C: TlsCrypto + Clone> CheckedServerHello<C> {
                 _ => None,
             });
         match (offered.application_protocols(), &selected) {
-            (None, None) => {}
+            // ALPN is optional in TLS (RFC 7301 §3.1). QUIC requires an
+            // answer to an offer (RFC 9001 §8.1).
+            (Some(_), None) if P::QUIC => return NoApplicationProtocolSnafu.fail(),
+            (_, None) => {}
             // `check_extensions` already rejects ALPN when unoffered; keep this
             // arm explicit alongside the protocol match.
             (None, Some(_)) => {
@@ -243,7 +255,6 @@ impl<C: TlsCrypto + Clone> CheckedServerHello<C> {
                 }
                 .into());
             }
-            (Some(_), None) => return NoApplicationProtocolSnafu.fail(),
             (Some(protocols), Some(selected)) => {
                 if !protocols
                     .names()

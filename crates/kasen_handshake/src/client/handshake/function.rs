@@ -7,11 +7,14 @@ use crate::{
         ServerTarget,
         checks::{
             certificate::AuthenticatedServer,
-            client_hello::{ClientHelloInput, ClientHelloToSend, client_hello},
+            client_hello::{ClientHelloInput, ClientHelloToSend, client_hello_for},
             encrypted_extensions::{
                 EarlyDataOutcome, EncryptedExtensionsParts, ServerAuthentication,
             },
-            new_session_ticket::{TicketOrigin, check_post_handshake_message},
+            new_session_ticket::{
+                CheckedNewSessionTicket, TicketOrigin, check_post_handshake_message,
+                check_record_ticket,
+            },
             server_hello::{AcceptedServerHello, ServerReply},
         },
         handshake::{
@@ -26,6 +29,7 @@ use crate::{
     clock::Clock,
     crypto::TlsCrypto,
     crypto_stream::{CryptoInputExt as _, CryptoLevel, CryptoOutputExt as _},
+    extension::OpaqueData,
     handshake::{
         HandshakeError, ProtocolConfiguration, ProtocolViolationError, ReturnedHandshakeError,
         RunHandshakeError,
@@ -33,10 +37,12 @@ use crate::{
     handshake_io::{alert, finish_handshake, transport, unless_closed},
     key_log::{KeyLog, KeyLogLabel},
     message::{
-        HandshakeMessage, HandshakeType, MessageLimits, ReceivedMessageType,
-        certificate::{Certificate, CertificateList, codec::write_certificate},
+        HandshakeMessage, HandshakeType, LegacySessionId, MessageLimits, ReceivedMessageType,
+        certificate::{Certificate, CertificateEntry, CertificateList, codec::write_certificate},
         codec::{ReadHandshakeMessageError, read_expected_handshake_message},
+        new_session_ticket::codec::ReadNewSessionTicketError,
     },
+    profile::{QuicProfile, RecordProfile, TransportProfile},
     resumption::ResumptionScope,
     role::Client,
     schedule::{ClientFinishedToSend, ResumptionSecret, VerifiedServerFinished},
@@ -126,13 +132,14 @@ where
         }
     };
 
-    let (completed, error) = match complete(&mut io, config, prepared).await {
-        Ok(reception) => {
-            let Err(error) = keep_tickets(&mut io, reception).await;
-            (true, error)
-        }
-        Err(error) => (false, error),
-    };
+    let (completed, error) =
+        match complete(&mut io, config, prepared, QuicProfile, (), |_| {}).await {
+            Ok(reception) => {
+                let Err(error) = keep_tickets(&mut io, reception).await;
+                (true, error)
+            }
+            Err(error) => (false, error),
+        };
     finish_handshake!(io, W, completed, error)
 }
 
@@ -140,8 +147,60 @@ where
 /// failure is shared.
 type Failed<V, W> = HandshakeError<ClientAlertError<V>, <W as ClientTransport>::Error>;
 
-/// What keeping tickets needs of the completed handshake.
-struct TicketReception<B: TlsCrypto, K, Z> {
+/// Runs a TLS record-layer handshake through the client's Finished and
+/// moves the connection to the application traffic keys. The caller supplies
+/// the offer returned by [`check_configuration`] for this configuration, a
+/// session ID per RFC 8446 §4.1.2 and a resumption scope distinct from QUIC.
+/// The record layer handles alerts and delivers NewSessionTicket messages
+/// to [`TicketReception::receive`]. This handshake never sends early data.
+///
+/// # Errors
+///
+/// Returns a TLS alert or a transport failure. On failure or cancellation,
+/// discard the connection.
+#[allow(clippy::type_complexity)]
+pub async fn record_handshake<W, B, F, K, V, Z, G, U>(
+    io: &mut impl LentAccess<Family = W>,
+    config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
+    prepared: PreparedOffer<B, F::Attempt>,
+    session_id: LegacySessionId,
+) -> Result<
+    RecordHandshakeCompleted<B, K, Z>,
+    HandshakeError<ClientAlertError<V::Error>, <W as ClientTransport>::Error>,
+>
+where
+    W: ClientConnection<B, SharedClientAlertError<V>>,
+    B: TlsCrypto + Clone,
+    F: Offering<B>,
+    K: ClientTicketStore,
+    V: CertificateVerifier,
+    V::Error: CallsForAlert,
+    Z: Clock,
+    G: KeyLog,
+    U: ProtocolConfiguration<W, <W as ClientTransport>::Error>,
+{
+    let mut peer_certificates = Vec::new();
+    let tickets = complete(io, config, prepared, RecordProfile, session_id, |entries| {
+        peer_certificates = entries.iter().map(|entry| entry.data().clone()).collect();
+    })
+    .await?;
+    move_to(io, CryptoLevel::OneRtt)?;
+    Ok(RecordHandshakeCompleted {
+        tickets,
+        peer_certificates,
+    })
+}
+
+/// Record-only outputs of the authenticated client handshake.
+pub struct RecordHandshakeCompleted<B: TlsCrypto, K, Z> {
+    /// Session ticket reception for this connection.
+    pub tickets: TicketReception<B, K, Z>,
+    /// DER certificates presented by the peer. Empty on PSK resumption.
+    pub peer_certificates: Vec<Bytes>,
+}
+
+/// A completed client handshake and the state to receive session tickets.
+pub struct TicketReception<B: TlsCrypto, K, Z> {
     tickets: K,
     clock: Z,
     target: ServerTarget,
@@ -152,12 +211,35 @@ struct TicketReception<B: TlsCrypto, K, Z> {
     resumption: ResumptionSecret<Client, B>,
 }
 
+impl<B: TlsCrypto, K: ClientTicketStore, Z: Clock> TicketReception<B, K, Z> {
+    /// Receives a NewSessionTicket over the TLS record layer and stores it
+    /// for 1-RTT resumption if usable.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadNewSessionTicketError`] for a malformed ticket or another message.
+    pub fn receive(&mut self, message: &HandshakeMessage) -> Result<(), ReadNewSessionTicketError> {
+        self.store(check_record_ticket(message)?);
+        Ok(())
+    }
+
+    fn store(&self, checked: Option<CheckedNewSessionTicket>) {
+        if let Some(ticket) = checked {
+            let ticket = ticket.stored_ticket(&self.resumption, &self.origin, self.clock.now());
+            self.tickets.store(&self.target, &self.scope, ticket);
+        }
+    }
+}
+
 /// Runs the handshake until it is complete.
 #[allow(clippy::type_complexity)]
-async fn complete<W, B, F, K, V, Z, G, U>(
+async fn complete<W, B, F, K, V, Z, G, U, P: TransportProfile>(
     io: &mut impl LentAccess<Family = W>,
     config: ClientHandshakeConfiguration<B, F, K, V, Z, G, U>,
     PreparedOffer { offer, attempt }: PreparedOffer<B, F::Attempt>,
+    profile: P,
+    session_id: P::SessionId,
+    keep_chain: impl FnOnce(&[CertificateEntry<Bytes>]),
 ) -> Result<TicketReception<B, K, Z>, Failed<V::Error, W>>
 where
     W: ClientConnection<B, SharedClientAlertError<V>>,
@@ -196,7 +278,12 @@ where
     let input = ClientHelloInput {
         target,
         offer,
-        transport_parameters: io.local(),
+        transport_parameters: if P::QUIC {
+            io.local()
+        } else {
+            // An empty vector always fits a TLS extension.
+            OpaqueData::new(Bytes::new()).expect("empty transport parameters")
+        },
         application_protocols,
         ticket,
         early_data: settings.early_data,
@@ -205,7 +292,8 @@ where
         encoded,
         early_data,
         sent,
-    } = client_hello(backend, input, &clock).map_err(|source| alert(source.into()))?;
+    } = client_hello_for(profile, backend, input, &clock, session_id)
+        .map_err(|source| alert(source.into()))?;
     write_message(io, &encoded).await?;
     let random = *sent.offered().random();
     if let Some(offered) = &early_data {
@@ -288,7 +376,11 @@ where
         protocol_configuration.configure(view.into_pin(), application_protocol.as_ref())
     })
     .map_err(transport)?;
-    let scope = io.peer(&peer_transport_parameters).map_err(transport)?;
+    let scope = if P::QUIC {
+        io.peer(&peer_transport_parameters).map_err(transport)?
+    } else {
+        scope
+    };
     if sending_early && early_data == EarlyDataOutcome::Rejected {
         io.with(|view| W::reject_early_data(view.into_pin()))
             .map_err(transport)?;
@@ -316,9 +408,17 @@ where
                     let message =
                         read_message(io, limits, Some(hash), &[ReceivedMessageType::Certificate])
                             .await?;
-                    unless_closed!(io, W, requested.certificate(&verifier, &message))
+                    unless_closed!(
+                        io,
+                        W,
+                        requested.certificate_with_chain(&verifier, &message, keep_chain)
+                    )
                 } else {
-                    unless_closed!(io, W, awaiting.certificate(&verifier, &message))
+                    unless_closed!(
+                        io,
+                        W,
+                        awaiting.certificate_with_chain(&verifier, &message, keep_chain)
+                    )
                 };
                 let awaiting = verified.map_err(|source| alert(source.into()))?;
                 let message = read_message(
@@ -452,16 +552,7 @@ where
     K: ClientTicketStore,
     Z: Clock,
 {
-    let TicketReception {
-        tickets,
-        clock,
-        target,
-        limits,
-        hash,
-        origin,
-        scope,
-        resumption,
-    } = reception;
+    let TicketReception { limits, hash, .. } = reception;
     move_to(io, CryptoLevel::OneRtt)?;
     let expected = &[ReceivedMessageType::NewSessionTicket];
     loop {
@@ -479,10 +570,7 @@ where
             }
             result => result?,
         };
-        if let Some(ticket) = check_post_handshake_message(&message)? {
-            let ticket = ticket.stored_ticket(&resumption, &origin, clock.now());
-            tickets.store(&target, &scope, ticket);
-        }
+        reception.store(check_post_handshake_message(&message)?);
     }
 }
 

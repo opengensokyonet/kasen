@@ -187,3 +187,36 @@ fn stored_ticket_copies_bytes_out_of_received_message_buffers() {
     assert!(ranges_disjoint(stored_alpn, &ee_buf));
     assert!(ranges_disjoint(stored_alpn, &nst_buf));
 }
+
+#[test]
+fn record_accepts_byte_limits_but_only_quic_enables_early_data() {
+    use super::{CheckPostHandshakeMessageError, check_record_ticket};
+    use crate::handshake::ProtocolViolationError;
+    for size in [
+        MaxEarlyDataSize::new(0),
+        MaxEarlyDataSize::new(16_384),
+        MaxEarlyDataSize::QUIC,
+    ] {
+        let ticket = NewSessionTicket::new(
+            TicketLifetime::new(600).unwrap(),
+            0,
+            TicketNonce::new(Bytes::new()).unwrap(),
+            Bytes::from_static(b"ticket"),
+            vec![NewSessionTicketExtension::EarlyData(size)],
+        )
+        .unwrap();
+        let message = HandshakeMessage::from_encoded(encode(ticket.encoded_len(), |dst| {
+            write_new_session_ticket(dst, &ticket)
+        }));
+        let checked = check_record_ticket(&message).unwrap().unwrap();
+        assert!(!checked.early_data);
+        let quic = check_post_handshake_message(&message);
+        if size == MaxEarlyDataSize::QUIC {
+            assert!(quic.unwrap().unwrap().early_data);
+        } else {
+            assert!(
+                matches!(quic, Err(CheckPostHandshakeMessageError::Violation { source: ProtocolViolationError::MaxEarlyDataSize { source } }) if source.size() == size)
+            );
+        }
+    }
+}

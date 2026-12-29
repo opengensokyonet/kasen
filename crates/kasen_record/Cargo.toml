@@ -1,0 +1,22 @@
+[package]
+name = "kasen_record"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "TLS 1.3 records and authenticated streams over nitori_io"
+
+[dependencies]
+kasen_handshake = { path = "../kasen_handshake", default-features = false }
+bytes.workspace = true
+nitori_call.workspace = true
+nitori_crypto.workspace = true
+nitori_io.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+kasen_handshake = { path = "../kasen_handshake" }
+nitori_crypto_aws_lc.workspace = true
+nitori_sync.workspace = true
+rustls.workspace = true
+time.workspace = true
