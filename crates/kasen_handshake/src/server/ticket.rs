@@ -332,6 +332,17 @@ const TICKET_LEN: usize = 16;
 ///
 /// `R` generates the tickets and `K` tells the time. The table is shared
 /// state of the family `Y`, its tickets hashed by `S`.
+///
+/// # Reentrancy
+///
+/// [`TicketPolicy::open`] evaluates each offered identity's `AsRef<[u8]>` and
+/// clones `T` outside the table's own borrow, so they may query or mutate the
+/// table (for example calling [`len`](Self::len), sealing, or opening another
+/// ticket). However, each stored `T` is synchronized by `Y::SharedState<T>` so
+/// concurrent openings of the same ticket wait rather than miss while keeping
+/// `T: Send` (without requiring `T: Sync`); consequently `T::clone` must not
+/// recursively reopen the same ticket that is currently being cloned, and `S`
+/// (`BuildHasher`) must not reenter the table.
 pub struct ZeroRttOnceTicketTable<T, R, K, Y: Synchronization, S> {
     entries: Y::SharedState<TableEntries<T, Y, S>>,
     random: R,

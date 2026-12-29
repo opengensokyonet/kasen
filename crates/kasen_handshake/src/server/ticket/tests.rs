@@ -627,3 +627,98 @@ fn admit_early_data_does_not_spend_a_replaced_entry_with_the_same_key() {
     assert!(opens(&table, &first));
     assert_indexed(&table);
 }
+
+#[test]
+fn concurrent_open_waits_for_same_ticket_target_clone_without_missing() {
+    use std::sync::{Barrier, mpsc};
+
+    struct BlockingTarget {
+        entered: Option<Arc<Barrier>>,
+        release: Option<Arc<Barrier>>,
+        id: u8,
+    }
+    impl Clone for BlockingTarget {
+        fn clone(&self) -> Self {
+            if let Some(entered) = &self.entered {
+                entered.wait();
+            }
+            if let Some(release) = &self.release {
+                release.wait();
+            }
+            Self {
+                entered: None,
+                release: None,
+                id: self.id,
+            }
+        }
+    }
+
+    let clk = clock();
+    type ConcurrentTable = ZeroRttOnceTicketTable<
+        BlockingTarget,
+        AwsLcBackend,
+        Arc<TestClock>,
+        MutexSynchronization,
+        RandomState,
+    >;
+    let table = ConcurrentTable::new(AwsLcBackend, clk.clone(), 1, TicketLifetime::MAX, true, 2);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let session = Resumable {
+        target: BlockingTarget {
+            entered: None,
+            release: None,
+            id: 7,
+        },
+        suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+        application_protocol: None,
+        transport_parameters: Bytes::new(),
+        scope: ResumptionScope::empty(),
+        authenticated_at: clk.now(),
+    };
+    let slot = now(table.issuing(&session).next()).unwrap();
+    let ticket = now(slot.seal(psk(1), &TicketNonce::new([0]).unwrap(), 0, no_limit())).unwrap();
+    let key: [u8; super::TICKET_LEN] = ticket.ticket().as_ref().try_into().unwrap();
+    // Arm the stored target so only the first clone blocks on the barriers.
+    table.entries.with(|entries| {
+        entries.map.get(&key).unwrap().target.with(|t| {
+            t.entered = Some(Arc::clone(&entered));
+            t.release = Some(Arc::clone(&release));
+        });
+    });
+
+    let offer1 = OfferedPsks::new(
+        vec![PskIdentity::new(ticket.ticket().clone(), 0).unwrap()],
+        vec![PskBinderEntry::new(Bytes::from_static(&[0; 32])).unwrap()],
+    )
+    .unwrap();
+    let offer2 = offer1.clone();
+    let t1 = table.clone();
+    let t2 = table.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let h1 = std::thread::spawn(move || {
+        let opened = now(t1.open(&offer1)).expect("first thread opens ticket");
+        opened.opened.state().resumable.target.id
+    });
+    // Wait until thread 1 is inside `target.clone()` (outside table borrow).
+    entered.wait();
+    // Disarm subsequent clones on the stored target only happens after h1 releases;
+    // start thread 2 now so it contends on the same ticket while h1 is cloning.
+    let h2 = std::thread::spawn(move || {
+        let opened = now(t2.open(&offer2)).expect("second thread must wait and still open ticket");
+        let id = opened.opened.state().resumable.target.id;
+        done_tx.send(id).unwrap();
+    });
+    // While h1 holds the target slot, the table itself remains queryable.
+    assert_eq!(table.len(), 1);
+    // Let h1 complete its clone; h2 will now acquire the target and also clone.
+    // Note: h2 also hits the same stored target's barriers, so disarm them?
+    // Wait: both barriers are 2-party, so release h1, then satisfy h2's entered+release.
+    release.wait();
+    assert_eq!(h1.join().unwrap(), 7);
+    entered.wait();
+    release.wait();
+    assert_eq!(done_rx.recv().unwrap(), 7);
+    h2.join().unwrap();
+}
