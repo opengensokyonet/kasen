@@ -358,7 +358,7 @@ fn assert_indexed(table: &Table) {
         let authentications: BTreeSet<_> = entries
             .map
             .values()
-            .map(|e| (e.state.resumable.authenticated_at, e.sequence))
+            .map(|e| (e.meta.authenticated_at, e.sequence))
             .collect();
         assert_eq!(entries.by_authentication, authentications);
     });
@@ -555,6 +555,75 @@ fn sequence_exhaustion_preserves_the_oldest_ticket_and_indexes() {
         now(slot.seal(psk(2), &nonce, 0, no_limit())),
         Err(SealTicketError::TableFull)
     ));
+    assert!(opens(&table, &first));
+    assert_indexed(&table);
+}
+
+#[test]
+fn ticket_table_only_requires_target_to_be_send_under_mutex_synchronization() {
+    use core::cell::Cell;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+
+    type CellTable = ZeroRttOnceTicketTable<
+        Cell<u8>,
+        AwsLcBackend,
+        Arc<TestClock>,
+        MutexSynchronization,
+        RandomState,
+    >;
+    assert_send_sync::<CellTable>();
+    assert_send::<super::TableOpened<Cell<u8>, MutexSynchronization, RandomState>>();
+    assert_send::<
+        super::TableSlot<Cell<u8>, AwsLcBackend, Arc<TestClock>, MutexSynchronization, RandomState>,
+    >();
+    assert_send::<
+        super::TableIssuing<
+            Cell<u8>,
+            AwsLcBackend,
+            Arc<TestClock>,
+            MutexSynchronization,
+            RandomState,
+        >,
+    >();
+}
+
+#[test]
+fn admit_early_data_does_not_spend_a_replaced_entry_with_the_same_key() {
+    let clk = clock();
+    let table = table(&clk, true, 4);
+    let first = issue(&table, 1);
+    let key: [u8; super::TICKET_LEN] = first.as_ref().try_into().unwrap();
+    let offer = OfferedPsks::new(
+        vec![PskIdentity::new(first.clone(), 0).unwrap()],
+        vec![PskBinderEntry::new(Bytes::from_static(&[0; 32])).unwrap()],
+    )
+    .unwrap();
+    let stale = now(table.open(&offer)).unwrap().opened;
+    // Simulate the same key being replaced by a newer insertion sequence.
+    let (meta, target) = super::EntryMeta::from_state(super::TicketState {
+        resumable: session(clk.now()),
+        ticket_age_add: 0,
+        issued_at: clk.now(),
+        lifetime: TicketLifetime::new(3600).unwrap(),
+        early_data: true,
+    });
+    table.entries.with(|entries| {
+        let sequence = entries.next_sequence;
+        entries.next_sequence += 1;
+        entries.insert(
+            key,
+            super::Entry {
+                sequence,
+                psk: psk(2).into(),
+                meta,
+                target: <MutexSynchronization as nitori_sync::Synchronization>::share(target),
+            },
+        );
+    });
+    assert!(!now(stale.admit_early_data(hello)));
+    assert_eq!(table.len(), 1);
     assert!(opens(&table, &first));
     assert_indexed(&table);
 }

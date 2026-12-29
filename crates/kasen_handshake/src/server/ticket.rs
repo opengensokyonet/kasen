@@ -34,7 +34,6 @@ use crate::{
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
     vec::Vec,
 };
 use bytes::Bytes;
@@ -334,7 +333,7 @@ const TICKET_LEN: usize = 16;
 /// `R` generates the tickets and `K` tells the time. The table is shared
 /// state of the family `Y`, its tickets hashed by `S`.
 pub struct ZeroRttOnceTicketTable<T, R, K, Y: Synchronization, S> {
-    entries: Y::SharedState<TableEntries<T, S>>,
+    entries: Y::SharedState<TableEntries<T, Y, S>>,
     random: R,
     clock: K,
     settings: TableSettings,
@@ -346,8 +345,8 @@ pub struct ZeroRttOnceTicketTable<T, R, K, Y: Synchronization, S> {
 /// Entries come and go only through `insert` and `remove`, which keep every
 /// index holding exactly the entries of `map`, but for `by_expiry`, which
 /// leaves out those without a [`Entry::lifetime_end`].
-struct TableEntries<T, S> {
-    map: HashMap<[u8; TICKET_LEN], Arc<Entry<T>>, S>,
+struct TableEntries<T, Y: Synchronization, S> {
+    map: HashMap<[u8; TICKET_LEN], Entry<T, Y>, S>,
     /// The ticket of each entry by insertion sequence, oldest first.
     by_sequence: BTreeMap<u64, [u8; TICKET_LEN]>,
     /// The end of the ticket_lifetime of each entry, with its sequence.
@@ -359,7 +358,7 @@ struct TableEntries<T, S> {
     next_sequence: u64,
 }
 
-impl<T, S: BuildHasher + Default> Default for TableEntries<T, S> {
+impl<T, Y: Synchronization, S: BuildHasher + Default> Default for TableEntries<T, Y, S> {
     fn default() -> Self {
         Self {
             map: HashMap::default(),
@@ -371,38 +370,46 @@ impl<T, S: BuildHasher + Default> Default for TableEntries<T, S> {
     }
 }
 
-impl<T, S: BuildHasher> TableEntries<T, S> {
-    fn insert(&mut self, key: [u8; TICKET_LEN], entry: Entry<T>) -> Option<Arc<Entry<T>>> {
+impl<T, Y: Synchronization, S: BuildHasher> TableEntries<T, Y, S> {
+    fn insert(&mut self, key: [u8; TICKET_LEN], entry: Entry<T, Y>) -> Option<Entry<T, Y>> {
         let replaced = self.remove(&key);
         self.by_sequence.insert(entry.sequence, key);
         if let Some(end) = entry.lifetime_end() {
             self.by_expiry.insert((end, entry.sequence));
         }
         self.by_authentication
-            .insert((entry.state.resumable.authenticated_at, entry.sequence));
-        self.map.insert(key, Arc::new(entry));
+            .insert((entry.meta.authenticated_at, entry.sequence));
+        self.map.insert(key, entry);
         replaced
     }
 
-    fn remove(&mut self, key: &[u8; TICKET_LEN]) -> Option<Arc<Entry<T>>> {
+    fn remove(&mut self, key: &[u8; TICKET_LEN]) -> Option<Entry<T, Y>> {
         let entry = self.map.remove(key)?;
         self.by_sequence.remove(&entry.sequence);
         if let Some(end) = entry.lifetime_end() {
             self.by_expiry.remove(&(end, entry.sequence));
         }
         self.by_authentication
-            .remove(&(entry.state.resumable.authenticated_at, entry.sequence));
+            .remove(&(entry.meta.authenticated_at, entry.sequence));
         Some(entry)
     }
 
-    fn remove_sequence(&mut self, sequence: u64, retired: &mut Vec<Arc<Entry<T>>>) {
+    fn remove_matching(&mut self, key: &[u8; TICKET_LEN], sequence: u64) -> Option<Entry<T, Y>> {
+        if self.map.get(key).is_some_and(|e| e.sequence == sequence) {
+            self.remove(key)
+        } else {
+            None
+        }
+    }
+
+    fn remove_sequence(&mut self, sequence: u64, retired: &mut Vec<Entry<T, Y>>) {
         // invariant: every sequence in an index is in `by_sequence`.
         let key = self.by_sequence[&sequence];
         retired.extend(self.remove(&key));
     }
 
     /// Removes the oldest inserted entry; `false` when there is none.
-    fn evict_oldest(&mut self, retired: &mut Vec<Arc<Entry<T>>>) -> bool {
+    fn evict_oldest(&mut self, retired: &mut Vec<Entry<T, Y>>) -> bool {
         let Some((_, &key)) = self.by_sequence.first_key_value() else {
             return false;
         };
@@ -415,7 +422,7 @@ impl<T, S: BuildHasher> TableEntries<T, S> {
         &mut self,
         now: UtcDateTime,
         max_resumption_lifetime: Option<Duration>,
-        retired: &mut Vec<Arc<Entry<T>>>,
+        retired: &mut Vec<Entry<T, Y>>,
     ) {
         // A stored lifetime is not zero, so it has passed once `now` reaches
         // its end, and not while the clock reads earlier than the issue.
@@ -448,10 +455,73 @@ struct TableSettings {
     max_resumption_lifetime: Option<Duration>,
 }
 
-struct Entry<T> {
+/// All fields of a [`TicketState`] except the caller's target `T`.
+///
+/// Cloning this metadata executes only internal crate code, so a table borrow
+/// can copy it without invoking user `Clone` implementations.
+#[derive(Clone)]
+struct EntryMeta {
+    suite: CipherSuite,
+    application_protocol: Option<ProtocolName<Bytes>>,
+    transport_parameters: Bytes,
+    scope: ResumptionScope,
+    authenticated_at: UtcDateTime,
+    ticket_age_add: u32,
+    issued_at: UtcDateTime,
+    lifetime: TicketLifetime,
+    early_data: bool,
+}
+
+impl EntryMeta {
+    fn from_state<T>(state: TicketState<T>) -> (Self, T) {
+        let Resumable {
+            suite,
+            application_protocol,
+            target,
+            transport_parameters,
+            scope,
+            authenticated_at,
+        } = state.resumable;
+        let meta = Self {
+            suite,
+            application_protocol,
+            transport_parameters,
+            scope,
+            authenticated_at,
+            ticket_age_add: state.ticket_age_add,
+            issued_at: state.issued_at,
+            lifetime: state.lifetime,
+            early_data: state.early_data,
+        };
+        (meta, target)
+    }
+
+    fn into_state<T>(self, target: T) -> TicketState<T> {
+        TicketState {
+            resumable: Resumable {
+                suite: self.suite,
+                application_protocol: self.application_protocol,
+                target,
+                transport_parameters: self.transport_parameters,
+                scope: self.scope,
+                authenticated_at: self.authenticated_at,
+            },
+            ticket_age_add: self.ticket_age_add,
+            issued_at: self.issued_at,
+            lifetime: self.lifetime,
+            early_data: self.early_data,
+        }
+    }
+}
+
+struct Entry<T, Y: Synchronization> {
     sequence: u64,
     psk: StoredPsk,
-    state: TicketState<T>,
+    meta: EntryMeta,
+    /// Kept in its own synchronized slot so opening can clone `T` outside the
+    /// table borrow while preserving `T: Send` (not `T: Sync`) under mutex
+    /// synchronization.
+    target: Y::SharedState<T>,
 }
 
 /// The PSK of an entry, kept as a [`Secret`], which a [`ResumptionPsk`]
@@ -478,21 +548,21 @@ fn has_passed(since: UtcDateTime, span: Duration, now: UtcDateTime) -> bool {
     elapsed(since, now).unwrap_or_default() >= span
 }
 
-impl<T> Entry<T> {
+impl<T, Y: Synchronization> Entry<T, Y> {
     /// When the ticket_lifetime ends, or `None` when that is past the range
     /// of [`UtcDateTime`], which no clock reaches.
     fn lifetime_end(&self) -> Option<UtcDateTime> {
-        let seconds = i64::from(self.state.lifetime.seconds());
-        self.state
+        let seconds = i64::from(self.meta.lifetime.seconds());
+        self.meta
             .issued_at
             .checked_add(time::Duration::seconds(seconds))
     }
 
     fn expired(&self, now: UtcDateTime, max_resumption_lifetime: Option<Duration>) -> bool {
-        let lifetime = Duration::from_secs(u64::from(self.state.lifetime.seconds()));
-        has_passed(self.state.issued_at, lifetime, now)
+        let lifetime = Duration::from_secs(u64::from(self.meta.lifetime.seconds()));
+        has_passed(self.meta.issued_at, lifetime, now)
             || max_resumption_lifetime
-                .is_some_and(|limit| has_passed(self.state.resumable.authenticated_at, limit, now))
+                .is_some_and(|limit| has_passed(self.meta.authenticated_at, limit, now))
     }
 }
 
@@ -609,26 +679,33 @@ where
             .enumerate()
             .find_map(|(index, identity)| {
                 let key = <[u8; TICKET_LEN]>::try_from(identity.identity().as_ref()).ok()?;
-                // Keep the snapshot alive through removal. Both cloning the target
-                // and dropping an expired target may reenter the table.
-                let (entry, expired) = self.entries.with(|entries| {
-                    let entry = Arc::clone(entries.map.get(&key)?);
-                    let expired = entry.expired(now, max_resumption_lifetime);
-                    if expired {
-                        entries.remove(&key);
+                // Keep displaced entries and target clones outside the table borrow,
+                // as both dropping and cloning the target may reenter the table.
+                let mut retired = None;
+                let entry = self.entries.with(|entries| {
+                    let entry = entries.map.get(&key)?;
+                    if entry.expired(now, max_resumption_lifetime) {
+                        retired = entries.remove(&key);
+                        return None;
                     }
-                    Some((entry, expired))
-                })?;
-                if expired {
-                    return None;
-                }
+                    Some((
+                        entry.sequence,
+                        entry.psk.copy(),
+                        entry.meta.clone(),
+                        entry.target.clone(),
+                    ))
+                });
+                drop(retired);
+                let (sequence, psk, meta, target) = entry?;
+                let target = target.with(|target| target.clone());
                 // An identity occupies several bytes of a u16-length vector.
                 let index = PskIndex::new(u16::try_from(index).expect("index of an identity"));
                 let opened = TableOpened {
                     entries: self.entries.clone(),
                     key,
-                    psk: entry.psk.copy(),
-                    state: entry.state.clone(),
+                    sequence,
+                    psk,
+                    state: meta.into_state(target),
                 };
                 Some(OpenedTicket { index, opened })
             });
@@ -770,13 +847,14 @@ impl<T, R: Random, K: Clock, Y: Synchronization, S: BuildHasher> TableSlot<T, R,
                 }
             }
             // Only this successful path takes the target.
-            let state = pending.take().expect("one insertion");
+            let (meta, target) = EntryMeta::from_state(pending.take().expect("one insertion"));
             retired.extend(entries.insert(
                 key,
                 Entry {
                     sequence,
                     psk: psk.into(),
-                    state,
+                    meta,
+                    target: Y::share(target),
                 },
             ));
             entries.next_sequence = next;
@@ -807,8 +885,9 @@ pub enum SealTicketError {
 
 /// A ticket of a [`ZeroRttOnceTicketTable`] that a ClientHello offered.
 pub struct TableOpened<T, Y: Synchronization, S> {
-    entries: Y::SharedState<TableEntries<T, S>>,
+    entries: Y::SharedState<TableEntries<T, Y, S>>,
     key: [u8; TICKET_LEN],
+    sequence: u64,
     psk: ResumptionPsk,
     state: TicketState<T>,
 }
@@ -827,7 +906,7 @@ impl<T, Y: Synchronization, S: BuildHasher> Opened<T> for TableOpened<T, Y, S> {
     fn admit_early_data(self, _hello: impl FnOnce() -> ClientHelloKey) -> Ready<bool> {
         let spent = self
             .entries
-            .with(|entries| entries.remove(&self.key))
+            .with(|entries| entries.remove_matching(&self.key, self.sequence))
             .is_some();
         ready(spent && self.state.early_data)
     }
