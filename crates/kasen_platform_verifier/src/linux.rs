@@ -203,6 +203,10 @@ impl<
         self.inner.support()
     }
 
+    fn allow_resumption(&self, target: &ServerTarget, identity: &SubjectPublicKey) -> bool {
+        self.inner.allow_resumption(target, identity)
+    }
+
     fn verify<'a>(
         &'a self,
         target: &'a ServerTarget,

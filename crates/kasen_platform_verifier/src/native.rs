@@ -3,7 +3,29 @@ use super::*;
 use crate::macos as os;
 #[cfg(windows)]
 use crate::windows as os;
+use kasen_handshake::verify::TrustGeneration;
 use snafu::ResultExt;
+
+// Only SPKIs cross the blocking job boundary. Hash them on return so
+// the caller's backend need not move into the worker.
+#[derive(Debug)]
+pub(super) struct VerifiedPath {
+    leaf: Bytes,
+    issuers: Vec<Bytes>,
+}
+
+impl VerifiedPath {
+    fn identity(
+        self,
+        generation: &TrustGeneration,
+        backend: &impl Hash,
+        distrust: &impl Distrust,
+    ) -> Result<SubjectPublicKey, VerifyError> {
+        generation
+            .verified_key(backend, distrust, &self.leaf, &self.issuers)
+            .context(LeafKeySnafu)
+    }
+}
 
 #[cfg(any(windows, test))]
 pub(super) mod cryptoapi;
@@ -15,31 +37,35 @@ pub(super) mod security;
 pub(super) fn check_path<'a>(
     path: impl IntoIterator<Item = &'a [u8]>,
     distrust: &impl Distrust,
-) -> Result<SubjectPublicKey, VerifyError> {
-    let mut leaf = None;
+) -> Result<VerifiedPath, VerifyError> {
+    let mut keys = Vec::new();
     for (index, der) in path.into_iter().enumerate() {
         let key = x509::spki(der).ok_or(VerifyError::ChainCertificateMalformed { index })?;
         if distrust.contains(key) {
             return Err(VerifyError::Distrusted { index });
         }
-        leaf.get_or_insert(key);
+        keys.push(Bytes::copy_from_slice(key));
     }
-    let key = leaf.ok_or(VerifyError::System {
+    let mut keys = keys.into_iter();
+    let leaf = keys.next().ok_or(VerifyError::System {
         operation: "read verified path",
         code: 0,
     })?;
-    SubjectPublicKey::from_spki(key).context(LeafKeySnafu)
+    Ok(VerifiedPath {
+        leaf,
+        issuers: keys.collect(),
+    })
 }
 
 fn offload<
     B: SpawnBlocking,
-    F: FnOnce(&ServerTarget, &[Bytes]) -> Result<SubjectPublicKey, VerifyError> + Send + 'static,
+    F: FnOnce(&ServerTarget, &[Bytes]) -> Result<VerifiedPath, VerifyError> + Send + 'static,
 >(
     blocking: &B,
     target: &ServerTarget,
     entries: &[CertificateEntry<Bytes>],
     verify: F,
-) -> impl Future<Output = Result<SubjectPublicKey, VerifyError>> + Send + 'static + use<B, F> {
+) -> impl Future<Output = Result<VerifiedPath, VerifyError>> + Send + 'static + use<B, F> {
     let job = check_input(entries).map(|()| {
         let target = target.clone();
         let certs: Vec<_> = entries.iter().map(|entry| entry.data().clone()).collect();
@@ -112,6 +138,7 @@ impl<C: Hash + SignatureVerify + Sync, B, K: Clock, D: Distrust, R: Revocation>
     ) -> Result<SubjectPublicKey, VerifyError<R::Error>> {
         check_input(entries)?;
         let certs: Vec<_> = entries.iter().map(|entry| entry.data().clone()).collect();
+        let generation = self.inner.generation.with(|current| current.clone());
         os::verify(
             target,
             &certs,
@@ -119,6 +146,7 @@ impl<C: Hash + SignatureVerify + Sync, B, K: Clock, D: Distrust, R: Revocation>
             self.policy,
             &*self.inner.distrust,
         )
+        .and_then(|path| path.identity(&generation, &self.inner.backend, &*self.inner.distrust))
         .map_err(native_error)
     }
 }
@@ -142,18 +170,30 @@ impl<
         support(&self.inner.backend)
     }
 
+    fn allow_resumption(&self, _: &ServerTarget, identity: &SubjectPublicKey) -> bool {
+        let generation = self.inner.generation.with(|current| current.clone());
+        generation.allows(identity, &self.inner.backend, &*self.inner.distrust)
+    }
+
     fn verify<'a>(
         &'a self,
         target: &'a ServerTarget,
         entries: &'a [CertificateEntry<Bytes>],
     ) -> Self::Verifying<'a> {
+        let generation = self.inner.generation.with(|current| current.clone());
+        let backend = &self.inner.backend;
+        let policy_keys = &*self.inner.distrust;
         let distrust = Arc::clone(&self.inner.distrust);
         let policy = self.policy;
         let now = self.inner.clock.now();
         let task = offload(&self.blocking, target, entries, move |target, certs| {
             os::verify(target, certs, now, policy, &*distrust)
         });
-        async move { task.await.map_err(native_error) }
+        async move {
+            task.await
+                .and_then(|path| path.identity(&generation, backend, policy_keys))
+                .map_err(native_error)
+        }
     }
 }
 

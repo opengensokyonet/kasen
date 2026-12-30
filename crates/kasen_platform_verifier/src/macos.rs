@@ -34,7 +34,7 @@ pub(super) fn verify(
     now: UtcDateTime,
     policy: NativePolicy,
     distrust: &impl Distrust,
-) -> Result<SubjectPublicKey, VerifyError> {
+) -> Result<native::VerifiedPath, VerifyError> {
     if certs.is_empty() {
         return Err(VerifyError::NoCertificate);
     }

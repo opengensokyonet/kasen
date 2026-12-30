@@ -115,7 +115,10 @@ impl ClientRecordOptions {
     }
 
     /// Partition tickets within the TLS record domain. Use distinct
-    /// scopes for different trust policies.
+    /// scopes for different trust policies. Before offering a PSK, the
+    /// client calls [`CertificateVerifier::allow_resumption`]. This lets a
+    /// verifier recheck trust changes within a scope. The default accepts
+    /// the ticket, so custom verifiers must opt into these checks.
     #[must_use]
     pub fn with_scope(mut self, scope: ResumptionScope) -> Self {
         self.common.scope = scope;

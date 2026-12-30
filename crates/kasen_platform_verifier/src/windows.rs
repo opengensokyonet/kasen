@@ -272,7 +272,7 @@ pub(super) fn verify(
     now: UtcDateTime,
     policy: NativePolicy,
     distrust: &impl Distrust,
-) -> Result<SubjectPublicKey, VerifyError> {
+) -> Result<native::VerifiedPath, VerifyError> {
     let (first, rest) = certs.split_first().ok_or(VerifyError::NoCertificate)?;
     let store = Store::new()?;
     let leaf = store.add(first, 0)?;

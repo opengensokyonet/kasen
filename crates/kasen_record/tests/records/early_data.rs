@@ -49,6 +49,45 @@ fn with_ticket(limit: u32) -> Endpoints {
 }
 
 #[test]
+fn removing_the_root_withholds_both_the_psk_and_the_early_request() {
+    use kasen_handshake::message::client_hello::{ClientHelloExtension, codec::read_client_hello};
+    let endpoints = with_ticket(5);
+    let config = endpoints.client();
+    config.verifier.anchors().replace([]).unwrap();
+    let (a, b) = pair(1);
+    let sent = a.output.clone();
+    let mut client = std::pin::pin!(connect_with_early_data(
+        a,
+        config,
+        compatibility().with_early_data(true),
+        Bytes::from_static(b"early"),
+    ));
+    cancel(client.as_mut());
+    let records = sent.records(0);
+    assert_eq!(records.len(), 1);
+    let hello = read_client_hello(&mut &records[0][5..]).unwrap();
+    assert!(hello.pre_shared_key().is_none());
+    assert!(
+        !hello
+            .extensions()
+            .contains(&ClientHelloExtension::EarlyData)
+    );
+    let (result, server) = run(
+        client,
+        accept(
+            b,
+            endpoints.server(H2, NamedGroup::X25519),
+            server_options(5),
+        ),
+    );
+    let Err(error) = result else {
+        panic!("accepted the removed root")
+    };
+    assert_eq!(error.alert(), Some(Alert::UNKNOWN_CA));
+    assert!(server.is_err());
+}
+
+#[test]
 fn exact_limit_across_records_can_be_accepted_declined_or_retried() {
     let limit = 16385;
     let data = Bytes::from(vec![42; limit as usize]);

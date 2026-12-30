@@ -24,8 +24,23 @@ fn check_every_key_in_the_os_path() {
         assert_eq!(err.alert(), AlertDescription::BAD_CERTIFICATE);
     }
     list.replace([b"other".as_slice()]);
+    #[cfg(target_os = "linux")]
+    let backend = nitori_crypto_aws_lc::AwsLcBackend;
+    #[cfg(any(windows, target_os = "macos"))]
+    let backend = crate::fixture::Schemes;
+    let generation = TrustGeneration::default();
+    let key = check_path(PATH, &list)
+        .unwrap()
+        .identity(&generation, &backend, &list)
+        .unwrap();
+    assert!(generation.clone().allows(&key, &backend, &list));
+    assert!(!TrustGeneration::default().allows(&key, &backend, &list));
+    for cert in PATH {
+        list.replace([x509::spki(cert).unwrap()]);
+        assert!(!generation.allows(&key, &backend, &list));
+    }
     assert_eq!(
-        check_path(PATH, &list).unwrap(),
+        key,
         SubjectPublicKey::from_spki(x509::spki(PATH[0]).unwrap()).unwrap()
     );
     assert!(matches!(
@@ -206,7 +221,14 @@ fn delivered_key_and_native_support() {
     });
     assert_eq!(worker.submitted(), 1);
     assert_eq!(
-        crate::worker::wait(task).unwrap(),
+        crate::worker::wait(task)
+            .unwrap()
+            .identity(
+                &TrustGeneration::default(),
+                &backend,
+                &SpkiDistrustList::<MutexSynchronization>::default(),
+            )
+            .unwrap(),
         SubjectPublicKey::from_spki(x509::spki(PATH[0]).unwrap()).unwrap()
     );
 }
@@ -241,6 +263,10 @@ fn offline_native_ssl_policy_with_an_exclusive_test_anchor() {
         worker::wait(verifier.verify(&target, &chain)).unwrap(),
         expected
     );
+    let identity = worker::wait(verifier.verify(&target, &chain)).unwrap();
+    assert!(verifier.allow_resumption(&target, &identity));
+    verifier.clone().reload().unwrap();
+    assert!(!verifier.allow_resumption(&target, &identity));
     let wrong = ServerTarget::from_host_name("other.test").unwrap();
     let err = verifier.verify_now(&wrong, &chain).unwrap_err();
     assert!(matches!(err, VerifyError::Name { .. }), "{err:?}");

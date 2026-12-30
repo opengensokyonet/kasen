@@ -11,6 +11,10 @@
 //! For a host-managed public root set with uniform CT enforcement use
 //! [`kasen_handshake::verify::WebPkiVerifier`] with a CT policy instead.
 //! All platforms accept DNS targets and check the selected path's SPKIs.
+//! Before PSK resumption, the verifier checks those keys again. Linux
+//! also checks that the selected anchor remains trusted. On Windows and
+//! macOS call [`PlatformVerifier::reload`] after changes to system trust
+//! to invalidate tickets across all clones. There is no OS store monitor.
 //! On Windows and macOS the asynchronous interface offloads blocking calls
 //! to the host. Dropping its future stops waiting without joining a running
 //! OS call. The host should bound the blocking queue and concurrency.
@@ -60,6 +64,8 @@ use kasen_handshake::{
 use nitori_crypto::{Hash, SignatureVerify};
 use nitori_runtime::{SpawnBlocking, TaskJoinError};
 use nitori_sync::MutexSynchronization;
+#[cfg(any(windows, target_os = "macos"))]
+use nitori_sync::SharedState as _;
 use snafu::Snafu;
 use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
 
@@ -285,6 +291,7 @@ struct Inner<C, K, D, R> {
     backend: C,
     clock: K,
     distrust: Arc<D>,
+    generation: std::sync::Mutex<kasen_handshake::verify::TrustGeneration>,
     _revocation: R,
 }
 
@@ -349,6 +356,7 @@ impl<C, B, K, D, R> PlatformVerifier<C, B, K, D, R> {
             backend,
             clock,
             distrust: Arc::new(distrust),
+            generation: Default::default(),
             _revocation: revocation,
         };
         Ok(Self {
@@ -404,13 +412,19 @@ impl<C, B, K, D, R> PlatformVerifier<C, B, K, D, R> {
 
     /// Re-reads Linux roots before atomically publishing a replacement.
     /// In-progress verifications retain their snapshot. On Windows and
-    /// macOS the OS owns the store and this succeeds without doing work.
+    /// macOS the OS owns the store. Call this after a trust change to
+    /// invalidate all prior tickets, including tickets from verifications
+    /// already in progress. The next full handshake consults the OS.
     ///
     /// # Errors
     /// On [`LoadRootsError`] the previous snapshot remains installed.
     pub fn reload(&self) -> Result<(), LoadRootsError> {
         #[cfg(target_os = "linux")]
         self.inner.anchors().reload()?;
+        #[cfg(any(windows, target_os = "macos"))]
+        self.inner
+            .generation
+            .with(|current| *current = Default::default());
         Ok(())
     }
 }

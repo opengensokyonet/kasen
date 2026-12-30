@@ -35,7 +35,7 @@ use crate::{
     message::certificate::CertificateEntry,
     server::identity::PemError,
 };
-use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use bytes::Bytes;
 use core::{
     cell::RefCell,
@@ -55,14 +55,18 @@ use time::UtcDateTime;
 use webpki::{EndEntityCert, KeyUsage, VerifiedPath};
 
 mod der;
+mod distrust;
 pub mod public_key;
+mod resumption;
 pub mod transparency;
 
 #[cfg(test)]
 mod tests;
 
 pub use der::MalformedDerError;
+pub use distrust::{Distrust, SpkiDistrustList, SpkiHashes};
 pub use public_key::SubjectPublicKey;
+pub use resumption::TrustGeneration;
 
 /// How a client verifies the certificate chain of a server.
 pub trait CertificateVerifier {
@@ -76,6 +80,18 @@ pub trait CertificateVerifier {
 
     /// What the verifier accepts, for the ClientHello to state.
     fn support(&self) -> VerifierSupport;
+
+    /// Whether to offer a PSK for `target` under the current policy.
+    /// `identity` came from the original certificate authentication.
+    /// A refusal consumes this ticket. With no acceptable ticket the
+    /// client starts a full handshake, without offering early data.
+    ///
+    /// The default keeps accepting tickets within their resumption scope.
+    /// Verifiers with changing trust policies should override this method.
+    /// Wrappers should forward it along with [`Self::verify`].
+    fn allow_resumption(&self, _target: &ServerTarget, _identity: &SubjectPublicKey) -> bool {
+        true
+    }
 
     /// Verifies `certificates`, the entries of the server's Certificate
     /// message, leaf first, for `target`: the public key of the leaf.
@@ -98,12 +114,6 @@ pub trait TrustAnchors {
 
     /// The anchors now; a later update does not change a snapshot taken.
     fn snapshot(&self) -> Self::Snapshot<'_>;
-}
-
-/// Public keys refused wherever they appear in a path.
-pub trait Distrust {
-    /// Whether `spki`, a DER SubjectPublicKeyInfo, is refused.
-    fn contains(&self, spki: &[u8]) -> bool;
 }
 
 /// A revocation check of a verified path.
@@ -324,76 +334,6 @@ impl InvalidAnchorError {
     }
 }
 
-/// Public keys refused by their DER SubjectPublicKeyInfo, loaded and
-/// updated at run time.
-///
-/// The list is shared state of the family `Y`.
-pub struct SpkiDistrustList<Y: Synchronization> {
-    keys: Y::SharedState<BTreeSet<Box<[u8]>>>,
-}
-
-/// No keys.
-impl<Y: Synchronization> Default for SpkiDistrustList<Y> {
-    fn default() -> Self {
-        Self {
-            keys: Y::share(BTreeSet::new()),
-        }
-    }
-}
-
-impl<Y: Synchronization> fmt::Debug for SpkiDistrustList<Y> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let keys = self.keys.with(|keys| keys.clone());
-        f.debug_struct("SpkiDistrustList")
-            .field("keys", &keys)
-            .finish()
-    }
-}
-
-impl<Y: Synchronization> SpkiDistrustList<Y> {
-    /// The list of `keys`, DER SubjectPublicKeyInfos.
-    pub fn new<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Self {
-        Self {
-            keys: Y::share(keys.into_iter().map(Box::from).collect()),
-        }
-    }
-
-    /// Adds `key`.
-    pub fn insert(&self, key: &[u8]) {
-        self.keys.with(|keys| keys.insert(Box::from(key)));
-    }
-
-    /// Replaces the list with `keys`.
-    pub fn replace<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
-        let replacement = keys.into_iter().map(Box::from).collect();
-        self.keys.with(|keys| *keys = replacement);
-    }
-}
-
-impl<Y: Synchronization> Distrust for SpkiDistrustList<Y> {
-    fn contains(&self, spki: &[u8]) -> bool {
-        self.keys.with(|keys| keys.contains(spki))
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn formatting_distrust_keys_allows_reentrant_queries() {
-    use core::fmt::Write as _;
-    use nitori_sync::RefCellSynchronization;
-
-    struct Writer<'a>(&'a SpkiDistrustList<RefCellSynchronization>);
-    impl fmt::Write for Writer<'_> {
-        fn write_str(&mut self, _: &str) -> fmt::Result {
-            assert!(self.0.contains(b"key"));
-            Ok(())
-        }
-    }
-
-    let list = SpkiDistrustList::new([b"key".as_slice()]);
-    write!(Writer(&list), "{list:?}").unwrap();
-}
-
 /// A revocation check that checks nothing: every path passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NoRevocationCheck;
@@ -557,6 +497,12 @@ pub enum PathPosition {
 /// another path; when none passes, the error is that of the last path
 /// refused this way, or webpki's own when there was none.
 ///
+/// Before offering a PSK, the client checks the original path against
+/// the current [`Distrust`] policy and requires the same anchor (subject,
+/// key and name constraints) in the current snapshot. This does not rerun
+/// revocation or CT checks. Use separate resumption scopes for different
+/// policies and change scope when those checks must run again.
+///
 /// Certificate signatures are those of ECDSA over P-256 with SHA-256, P-384
 /// with SHA-384 and P-521 with SHA-512, Ed25519, RSASSA-PSS and
 /// RSASSA-PKCS1-v1_5, as far as the backend verifies their TLS schemes.
@@ -687,27 +633,29 @@ where
             None,
             Some(&check),
         );
-        if let Err(error) = verified {
-            return Err(match refusal.into_inner() {
-                Some(Refusal::Distrusted(position)) => {
-                    VerifyCertificateChainError::Distrusted { position }
-                }
-                Some(Refusal::Revocation(source)) => {
-                    VerifyCertificateChainError::Revocation { source }
-                }
-                Some(Refusal::Transparency(source)) => {
-                    VerifyCertificateChainError::Transparency { source }
-                }
-                None => VerifyCertificateChainError::Path {
-                    source: WebPkiError(error),
-                },
-            });
-        }
+        let path = verified.map_err(|error| match refusal.into_inner() {
+            Some(Refusal::Distrusted(position)) => {
+                VerifyCertificateChainError::Distrusted { position }
+            }
+            Some(Refusal::Revocation(source)) => VerifyCertificateChainError::Revocation { source },
+            Some(Refusal::Transparency(source)) => {
+                VerifyCertificateChainError::Transparency { source }
+            }
+            None => VerifyCertificateChainError::Path {
+                source: WebPkiError(error),
+            },
+        })?;
         end_entity
             .verify_is_valid_for_subject_name(&ServerName::DnsName(target.dns_name().clone()))
             .context(NameSnafu)?;
-        SubjectPublicKey::from_spki(end_entity.subject_public_key_info().as_ref())
-            .context(LeafKeySnafu)
+        let mut key = SubjectPublicKey::from_spki(end_entity.subject_public_key_info().as_ref())
+            .context(LeafKeySnafu)?;
+        key.path = Some(resumption::Path::web_pki(
+            &self.backend,
+            &self.distrust,
+            &path,
+        ));
+        Ok(key)
     }
 
     fn check_path(
@@ -770,6 +718,16 @@ where
             .filter(|&scheme| self.backend.signature_scheme(scheme).is_some())
             .collect();
         VerifierSupport::new(schemes, false)
+    }
+
+    fn allow_resumption(&self, _: &ServerTarget, identity: &SubjectPublicKey) -> bool {
+        identity.path.as_ref().is_some_and(|path| {
+            path.allows_web_pki(
+                &self.backend,
+                &self.distrust,
+                self.anchors.snapshot().as_ref(),
+            )
+        })
     }
 
     fn verify<'a>(

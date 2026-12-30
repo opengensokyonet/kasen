@@ -54,7 +54,12 @@ pub struct StoredTicket {
     pub transport_parameters: Bytes,
     /// The public key the server authenticated with on that connection,
     /// which a connection resumed with the ticket keeps as the server's
-    /// identity.
+    /// identity. Preserve this value when storing and renewing tickets.
+    /// Built-in verifiers share the verified path's trust information
+    /// across tickets. They keep SHA-256 digests of the SPKIs, or the
+    /// SPKIs themselves when the backend or distrust policy does not
+    /// support digests. Reconstructing only the leaf key loses that
+    /// evidence and requires a full handshake.
     pub identity: SubjectPublicKey,
     /// When the client originally authenticated the server with a
     /// certificate (not via PSK resumption). Resumed connections inherit
@@ -117,7 +122,8 @@ impl core::fmt::Debug for StoredTicket {
 pub trait ClientTicketStore {
     /// Takes a ticket for `target` in `scope` out of the store, or `None`
     /// when it has no usable one. The store does not hand the same ticket
-    /// out again.
+    /// out again. The client may call this repeatedly to discard tickets
+    /// refused by [`crate::verify::CertificateVerifier::allow_resumption`].
     fn take(&self, target: &ServerTarget, scope: &ResumptionScope) -> Option<StoredTicket>;
 
     /// Keeps `ticket`, received from `target` under `scope`.

@@ -74,6 +74,8 @@ fn stream_only<E>(error: HandshakeIoError<E>) -> E {
 }
 /// Connects to an authenticated server. The ticket store also receives
 /// NewSessionTicket messages during reads. Early data is never sent.
+/// Tickets refused by [`CertificateVerifier::allow_resumption`] are
+/// discarded. If none remain, the client authenticates by certificate.
 /// Cancellation releases the transport and any consumed ticket.
 #[allow(clippy::type_complexity)]
 pub async fn connect<I, B, F, K, V, Z, G>(
@@ -101,7 +103,9 @@ where
 }
 
 /// Offer the complete request as replayable application data. With no
-/// compatible ticket or when disabled, complete an ordinary handshake.
+/// compatible ticket, when all tickets fail the verifier's resumption
+/// check, or when disabled, complete an ordinary handshake without sending
+/// the request.
 /// Check [`TlsStream::early_data_accepted`] before deciding whether to retry.
 /// A request exceeding the ticket allowance fails without a partial send.
 /// Cancellation or failure can leave a request in flight.

@@ -102,7 +102,9 @@ pub struct ClientHelloInput<C> {
     /// [`client_hello`] does not check the server it came from: the caller
     /// passes only a ticket of `target`, as
     /// [`ClientTicketStore::take`](crate::client::ticket::ClientTicketStore::take)
-    /// returns.
+    /// returns. When building a hello directly, also check
+    /// [`crate::verify::CertificateVerifier::allow_resumption`] before
+    /// passing a ticket. The handshake functions do both checks.
     pub ticket: Option<StoredTicket>,
     /// Whether to offer 0-RTT when the ticket allows it.
     pub early_data: bool,

@@ -2,6 +2,7 @@
 
 use super::der::{self, MalformedDerError, Reader};
 use crate::alert::AlertDescription;
+use alloc::sync::Arc;
 use bytes::Bytes;
 use nitori_crypto::SignatureScheme;
 use snafu::{ResultExt, Snafu};
@@ -37,10 +38,29 @@ const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 
 
 /// A public key: its algorithm and the contents of its `subjectPublicKey`
 /// bit string, the form signature verification takes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Cloning preserves any verified path information for resumption.
+/// Equality and hashing identify the key alone, independent of its path.
+#[derive(Clone, Debug)]
 pub struct SubjectPublicKey {
     algorithm: PublicKeyAlgorithm,
     key: Bytes,
+    pub(super) path: Option<Arc<super::resumption::Path>>,
+}
+
+impl PartialEq for SubjectPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.algorithm == other.algorithm && self.key == other.key
+    }
+}
+
+impl Eq for SubjectPublicKey {}
+
+impl core::hash::Hash for SubjectPublicKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.algorithm.hash(state);
+        self.key.hash(state);
+    }
 }
 
 impl SubjectPublicKey {
@@ -57,6 +77,7 @@ impl SubjectPublicKey {
         Ok(Self {
             algorithm,
             key: Bytes::copy_from_slice(key),
+            path: None,
         })
     }
 

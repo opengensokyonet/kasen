@@ -382,11 +382,15 @@ macro_rules! server_handshake {
 macro_rules! client_handshake {
     ($endpoints:expr, $host:expr) => {{
         let endpoints: &Endpoints = $endpoints;
+        client_handshake!(endpoints, $host, verifier(&endpoints.clock))
+    }};
+    ($endpoints:expr, $host:expr, $verifier:expr) => {{
+        let endpoints: &Endpoints = $endpoints;
         ClientHandshake::new(
             AwsLcBackend,
             endpoints.offering.clone(),
             Arc::clone(&endpoints.client_tickets),
-            verifier(&endpoints.clock),
+            $verifier,
             Arc::clone(&endpoints.clock),
             (),
             ServerTarget::from_host_name($host).unwrap(),
@@ -413,14 +417,17 @@ macro_rules! poll_server {
 macro_rules! connect {
     ($endpoints:expr, $wire:expr, $host:expr, $change:expr) => {{
         let endpoints: &Endpoints = $endpoints;
-        let mut wire: Wire = $wire;
         let server = server_handshake!(endpoints);
         let client = client_handshake!(endpoints, $host);
+        connect!(@run server, client, $wire, $change)
+    }};
+    (@run $server:expr, $client:expr, $wire:expr, $change:expr) => {{
+        let mut wire: Wire = $wire;
         let mut server = pin!(LentCall::<ServerSide, _>::new(Serve::new(
-            server,
+            $server,
             MessageLimits::default()
         )));
-        let mut client = pin!(LentCall::<ClientSide, _>::new(Connect::new(client)));
+        let mut client = pin!(LentCall::<ClientSide, _>::new(Connect::new($client)));
         let run = run(
             &mut wire,
             |wire| poll_server!(server, wire),
@@ -687,6 +694,7 @@ mod protocol_offer;
 mod resumption;
 mod resumption_lifetime;
 mod resumption_scope;
+mod resumption_trust;
 mod retry_early_data;
 mod retry_preference;
 mod scripted_client;

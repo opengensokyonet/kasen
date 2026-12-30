@@ -127,6 +127,9 @@ fn all_path_positions() {
         );
         let entries = [entry(leaf), entry(intermediate)];
         let name = target();
+        let identity = verifier.verify_now(&name, &entries).unwrap();
+        assert!(verifier.allow_resumption(&name, &identity));
+        assert!(!verifier.allow_resumption(&name, &pki::leaf_key()));
         for (seed, expected) in [
             (2, PathPosition::EndEntity),
             (3, PathPosition::Intermediate { depth: 1 }),
@@ -134,6 +137,7 @@ fn all_path_positions() {
         ] {
             let spki = pki::spki(pki::key(seed).public_key());
             verifier.clone().distrust().replace([spki.as_slice()]);
+            assert!(!verifier.allow_resumption(&name, &identity));
             let err = verifier.verify_now(&name, &entries).unwrap_err();
             assert_eq!(err.alert(), Alert::BAD_CERTIFICATE);
             assert!(
@@ -141,6 +145,7 @@ fn all_path_positions() {
             );
         }
         verifier.distrust().replace([b"other".as_slice()]);
+        assert!(verifier.allow_resumption(&name, &identity));
         assert_eq!(
             verifier.verify_now(&name, &entries).unwrap(),
             pki::leaf_key()
@@ -235,9 +240,12 @@ fn reload_during_verification() {
             }
         ));
         resume.send(()).unwrap();
-        assert_eq!(ongoing.join().unwrap().unwrap(), pki::leaf_key());
+        let identity = ongoing.join().unwrap().unwrap();
+        assert_eq!(identity, pki::leaf_key());
+        assert!(!verifier.allow_resumption(&target(), &identity));
         fs::write(path, root).unwrap();
         verifier.reload().unwrap();
+        assert!(verifier.allow_resumption(&target(), &identity));
         assert_eq!(
             verifier
                 .verify_now(&target(), &[entry(pki::leaf())])

@@ -62,9 +62,11 @@ use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 /// server sends until the connection closes.
 ///
 /// It first checks what the host set up, as
-/// [`check_configuration`] does. Then it takes a ticket for the server and
-/// writes the ClientHello. It hands the connection the 0-RTT key once the
-/// ClientHello is written, the Handshake keys once the ServerHello is checked
+/// [`check_configuration`] does. It discards tickets refused by
+/// [`CertificateVerifier::allow_resumption`] before writing the first
+/// ClientHello. Without a ticket it performs a full handshake. It hands
+/// the connection the 0-RTT key once the ClientHello is written, the
+/// Handshake keys once the ServerHello is checked
 /// and the 1-RTT keys once its own Finished is written, and moves to a level
 /// only after that. When the server rejects 0-RTT, the connection learns of it
 /// at once.
@@ -336,7 +338,8 @@ where
     }
     let store_tickets = client_auth.is_none();
     let ticket = if store_tickets {
-        tickets.take(&target, &scope)
+        core::iter::from_fn(|| tickets.take(&target, &scope))
+            .find(|ticket| verifier.allow_resumption(&target, &ticket.identity))
     } else {
         None
     };
