@@ -80,6 +80,10 @@ impl ControlBudget {
 }
 
 struct Session<B: TlsCrypto, T> {
+    // The request belongs to the receiving generation. Its output can
+    // still be in flight when a crossed peer update starts the next one.
+    requested: bool,
+    flushing_request: bool,
     budget: ControlBudget,
     exporter: Exporter<B>,
     tickets: T,
@@ -152,6 +156,8 @@ where
                     eof: false,
                     shutdown: false,
                     respond: false,
+                    requested: false,
+                    flushing_request: false,
                 },
             },
         }
@@ -163,6 +169,17 @@ where
     /// The cipher suite selected by the server.
     pub fn cipher_suite(&self) -> CipherSuite {
         self.suite
+    }
+    /// Application records left under the current sending key, excluding
+    /// the eight slots reserved for control records. An accepted record
+    /// counts immediately, even before flush. Zero means the next nonempty
+    /// write will rotate the key, or the write half is closed.
+    #[must_use]
+    pub fn send_records_remaining(&self) -> u64 {
+        match &self.state {
+            State::Open { wire, .. } => wire.send.as_ref().map_or(0, |keys| keys.data_remaining()),
+            _ => 0,
+        }
     }
     /// Whether a ticket authenticated this connection.
     pub fn resumed(&self) -> bool {
@@ -261,7 +278,15 @@ where
         Poll::Ready(Err(TlsError::Closed))
     }
 
-    fn rotate(wire: &mut Wire<I, B>, request: KeyUpdateRequest) -> Result<(), StreamError<I>> {
+    // Drain previous output before committing the update. From queueing
+    // through installing the new key there is no cancellation point.
+    fn poll_rotate(
+        session: &mut Session<B, T>,
+        wire: &mut Wire<I, B>,
+        cx: &mut Context<'_>,
+        request: KeyUpdateRequest,
+    ) -> Poll<Result<(), StreamError<I>>> {
+        ready!(wire.drain(cx))?;
         let mut encoded = [0; 5];
         request.write(&mut encoded.as_mut_slice());
         wire.queue(record::HANDSHAKE, &encoded)?;
@@ -269,7 +294,14 @@ where
             .as_mut()
             .expect("established sending key")
             .update(&wire.backend)?;
-        Ok(())
+        match request {
+            KeyUpdateRequest::UpdateRequested => {
+                session.requested = true;
+                session.flushing_request = true;
+            }
+            KeyUpdateRequest::UpdateNotRequested => session.respond = false,
+        }
+        Poll::Ready(Ok(()))
     }
     fn respond(
         session: &mut Session<B, T>,
@@ -277,12 +309,59 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), StreamError<I>>> {
         if session.respond && !session.shutdown {
-            ready!(wire.drain(cx))?;
-            Self::rotate(wire, KeyUpdateRequest::UpdateNotRequested)?;
-            session.respond = false;
+            return Self::poll_rotate(session, wire, cx, KeyUpdateRequest::UpdateNotRequested);
         }
         Poll::Ready(Ok(()))
     }
+    fn queue_request(
+        session: &mut Session<B, T>,
+        wire: &mut Wire<I, B>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamError<I>>> {
+        if session.shutdown {
+            return Poll::Ready(Ok(()));
+        }
+        if !session.requested
+            && wire
+                .receive
+                .as_ref()
+                .is_some_and(|keys| keys.needs_peer_update())
+        {
+            // A reciprocal update must carry update_not_requested (§4.6.3).
+            let responded = session.respond;
+            ready!(Self::respond(session, wire, cx))?;
+            if responded {
+                // A crossed update can make our request unnecessary while
+                // the response is still draining. Reads must finish it.
+                session.flushing_request = true;
+            }
+            return Self::poll_rotate(session, wire, cx, KeyUpdateRequest::UpdateRequested);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn flush_output(
+        session: &mut Session<B, T>,
+        wire: &mut Wire<I, B>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamError<I>>> {
+        ready!(wire.flush(cx))?;
+        session.flushing_request = false;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_request(
+        session: &mut Session<B, T>,
+        wire: &mut Wire<I, B>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamError<I>>> {
+        ready!(Self::queue_request(session, wire, cx))?;
+        if session.flushing_request && !session.shutdown {
+            return Self::flush_output(session, wire, cx);
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// Queue and flush a sending key update. Optionally request a reciprocal
     /// update. Once queued the change remains committed across cancellation.
     pub async fn key_update(&mut self, request_peer: bool) -> Result<(), StreamError<I>> {
@@ -294,18 +373,15 @@ where
                 }
                 if !queued {
                     ready!(Self::respond(session, wire, cx))?;
-                    ready!(wire.drain(cx))?;
-                    Self::rotate(
-                        wire,
-                        if request_peer {
-                            KeyUpdateRequest::UpdateRequested
-                        } else {
-                            KeyUpdateRequest::UpdateNotRequested
-                        },
-                    )?;
+                    let request = if request_peer {
+                        KeyUpdateRequest::UpdateRequested
+                    } else {
+                        KeyUpdateRequest::UpdateNotRequested
+                    };
+                    ready!(Self::poll_rotate(session, wire, cx, request))?;
                     queued = true;
                 }
-                wire.flush(cx)
+                Self::flush_output(session, wire, cx)
             })
         })
         .await
@@ -322,7 +398,7 @@ where
                     session.shutdown = true;
                     wire.send = None;
                 }
-                wire.flush(cx)
+                Self::flush_output(session, wire, cx)
             })
         })
         .await
@@ -347,7 +423,15 @@ where
             if !out.has_remaining_mut() || session.eof {
                 return Poll::Ready(Ok(None));
             }
-            while session.pending.is_empty() {
+            loop {
+                // Check after processing the whole record: a peer KeyUpdate
+                // at the threshold has already reset the receiving counter.
+                // With backpressure in both directions, still let the
+                // reader free transport space. Propagate errors immediately.
+                let _ = Self::poll_request(session, wire, cx)?;
+                if !session.pending.is_empty() {
+                    break;
+                }
                 let fragment = ready!(wire.read(cx, session.post.is_fragmented()))?;
                 match fragment {
                     Fragment::ChangeCipherSpec => {
@@ -389,6 +473,7 @@ where
                                         .as_mut()
                                         .expect("open receiving key")
                                         .update(&wire.backend)?;
+                                    session.requested = false;
                                     session.respond |= request == KeyUpdateRequest::UpdateRequested;
                                 }
                             }
@@ -424,6 +509,23 @@ where
                 return Poll::Ready(Err(TlsError::WriteClosed));
             }
             ready!(Self::respond(session, wire, cx))?;
+            ready!(Self::poll_request(session, wire, cx))?;
+            if input.has_remaining()
+                && wire
+                    .send
+                    .as_ref()
+                    .expect("open sending key")
+                    .data_remaining()
+                    == 0
+            {
+                ready!(Self::poll_rotate(
+                    session,
+                    wire,
+                    cx,
+                    KeyUpdateRequest::UpdateNotRequested
+                ))?;
+            }
+            // Drain any committed KeyUpdate before consuming caller bytes.
             wire.write(cx, record::DATA, input)
         })
     }
@@ -442,7 +544,11 @@ where
     {
         view.get_pin_mut().get_mut().poll(cx, |session, wire, cx| {
             ready!(Self::respond(session, wire, cx))?;
-            wire.flush(cx)
+            ready!(Self::queue_request(session, wire, cx))?;
+            Self::flush_output(session, wire, cx)
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

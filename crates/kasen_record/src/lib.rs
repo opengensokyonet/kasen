@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 //! TLS 1.3 over an ordered byte stream. [`connect`] and [`accept`] perform
@@ -45,9 +45,16 @@
 //!
 //! # Limits
 //!
-//! Call [`TlsStream::key_update`] before the
-//! per-key limit (2^24 AES-GCM records or sequence exhaustion for ChaCha20).
-//! The stream fails closed on exhaustion.
+//! Application writes automatically rotate the sending key with eight
+//! records left before the per-key limit (2^24 for AES-GCM, sequence
+//! exhaustion for ChaCha20). See [`TlsStream::send_records_remaining`]
+//! and [`TlsStream::key_update`] for observation and manual rotation.
+//!
+//! At 2^23 received AES-GCM records the stream requests one peer update
+//! per receiving key. Reads attempt to flush this request and continue
+//! under write backpressure. Further reads, writes or a flush retry it.
+//! The receive limit is 23,726,566 records for AES-GCM (RFC 8446 §5.5).
+//! Neither direction permits a sequence number to wrap.
 //!
 //! To bound work without progress, the whole handshake (including a retry)
 //! permits one plaintext ChangeCipherSpec and two user_canceled warnings.
@@ -59,6 +66,8 @@
 //! treated as graceful. Invalid alert levels cause illegal_parameter.
 
 extern crate alloc;
+#[cfg(test)]
+extern crate self as kasen_record;
 
 mod error;
 mod handshake;

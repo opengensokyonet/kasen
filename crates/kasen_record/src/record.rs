@@ -5,7 +5,7 @@ use bytes::{BufMut, Bytes};
 use kasen_handshake::{
     alert::AlertDescription as Alert, crypto::TlsCrypto, schedule::TrafficSecret,
 };
-use nitori_crypto::{Aead, AeadAlgorithm, AeadKey};
+use nitori_crypto::{Aead, AeadAlgorithm, AeadKey, Secret};
 
 pub const MAX: usize = 1 << 14;
 const TAG: usize = AeadAlgorithm::TAG_LEN;
@@ -34,12 +34,23 @@ pub fn length(header: &[u8]) -> Result<usize, Error> {
     }
 }
 
+// RFC 8446 §5.5. A peer may use the full floor(2^24.5) allowance.
+// Our sender leaves room for control records even before its lower cap.
+const GCM_SEND_LIMIT: u64 = 1 << 24;
+const GCM_RECEIVE_LIMIT: u64 = 23_726_566;
+const GCM_REQUEST_AT: u64 = 1 << 23;
+const CONTROL_RESERVE: u64 = 8;
+
 pub struct Protection<B: Aead> {
     algorithm: AeadAlgorithm,
     key: B::Key,
-    iv: [u8; 12],
+    iv: Secret,
     secret: TrafficSecret,
     sequence: u64,
+    #[cfg(test)]
+    pub send_limit: u64,
+    #[cfg(test)]
+    pub request_at: u64,
 }
 
 impl<B: TlsCrypto + Aead> Protection<B> {
@@ -51,7 +62,7 @@ impl<B: TlsCrypto + Aead> Protection<B> {
         let supported = backend
             .aead_algorithm(algorithm)
             .ok_or(Error::Algorithm { algorithm })?;
-        let keys = secret.record_keys(backend, algorithm)?;
+        let keys = secret.record_secrets(backend, algorithm)?;
         let key = backend.aead_key(supported, keys.key.as_bytes())?;
         Ok(Self {
             algorithm,
@@ -59,6 +70,10 @@ impl<B: TlsCrypto + Aead> Protection<B> {
             iv: keys.iv,
             secret,
             sequence: 0,
+            #[cfg(test)]
+            send_limit: GCM_SEND_LIMIT,
+            #[cfg(test)]
+            request_at: GCM_REQUEST_AT,
         })
     }
     pub fn algorithm(&self) -> AeadAlgorithm {
@@ -67,7 +82,7 @@ impl<B: TlsCrypto + Aead> Protection<B> {
 
     pub fn update(&mut self, backend: &B) -> Result<(), Error> {
         self.secret.update_record_secret(backend)?;
-        let keys = self.secret.record_keys(backend, self.algorithm)?;
+        let keys = self.secret.record_secrets(backend, self.algorithm)?;
         let supported = backend
             .aead_algorithm(self.algorithm)
             .ok_or(Error::Algorithm {
@@ -78,12 +93,55 @@ impl<B: TlsCrypto + Aead> Protection<B> {
         self.sequence = 0;
         Ok(())
     }
-    fn nonce(&mut self) -> Result<[u8; 12], Error> {
-        // RFC 8446 §5.5: conservatively stop GCM at 2^24 full records.
-        if self.algorithm != AeadAlgorithm::ChaCha20Poly1305 && self.sequence >= 1 << 24 {
+    fn send_limit(&self) -> u64 {
+        #[cfg(test)]
+        let gcm_limit = self.send_limit;
+        #[cfg(not(test))]
+        let gcm_limit = GCM_SEND_LIMIT;
+        match self.algorithm {
+            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => gcm_limit,
+            AeadAlgorithm::ChaCha20Poly1305 => u64::MAX,
+        }
+    }
+
+    pub fn data_remaining(&self) -> u64 {
+        self.send_limit()
+            .saturating_sub(CONTROL_RESERVE)
+            .saturating_sub(self.sequence)
+    }
+
+    pub fn needs_peer_update(&self) -> bool {
+        #[cfg(test)]
+        let threshold = self.request_at;
+        #[cfg(not(test))]
+        let threshold = GCM_REQUEST_AT;
+        match self.algorithm {
+            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => self.sequence >= threshold,
+            AeadAlgorithm::ChaCha20Poly1305 => false,
+        }
+    }
+
+    fn send_nonce(&mut self, kind: u8) -> Result<[u8; 12], Error> {
+        if self.sequence >= self.send_limit() || (kind == DATA && self.data_remaining() == 0) {
             return Err(Error::Exhausted);
         }
-        let mut nonce = self.iv;
+        self.nonce()
+    }
+
+    fn receive_nonce(&mut self) -> Result<[u8; 12], Error> {
+        let limit = match self.algorithm {
+            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => GCM_RECEIVE_LIMIT,
+            AeadAlgorithm::ChaCha20Poly1305 => u64::MAX,
+        };
+        if self.sequence >= limit {
+            return Err(Error::Exhausted);
+        }
+        self.nonce()
+    }
+
+    fn nonce(&mut self) -> Result<[u8; 12], Error> {
+        let mut nonce = [0; AeadAlgorithm::NONCE_LEN];
+        nonce.copy_from_slice(self.iv.as_bytes());
         for (byte, seq) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
             *byte ^= seq;
         }
@@ -172,7 +230,7 @@ pub fn encode<B: TlsCrypto + Aead>(
         return Ok(());
     };
     bound(padding, MAX - body.len())?;
-    let nonce = keys.nonce()?;
+    let nonce = keys.send_nonce(kind)?;
     let start = out.len();
     let inner = body.len() + 1 + padding;
     header(out, DATA, inner + TAG);
@@ -216,7 +274,7 @@ pub fn decode<B: TlsCrypto + Aead>(
         // Only an authenticated record belongs to this epoch. A rejected
         // early record must leave the first handshake nonce available.
         let sequence = keys.sequence;
-        let nonce = keys.nonce()?;
+        let nonce = keys.receive_nonce()?;
         if let Err(error) = keys.key.open_in_place(&nonce, header, text, tag) {
             keys.sequence = sequence;
             return Err(error.into());

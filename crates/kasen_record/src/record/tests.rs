@@ -95,15 +95,81 @@ fn sequence_exhaustion_never_reuses_a_nonce() {
     ] {
         let mut tx = keys(algorithm);
         tx.sequence = limit - 1;
-        let last = tx.nonce().unwrap();
-        let mut expected = tx.iv;
+        let last = tx.send_nonce(ALERT).unwrap();
+        let mut expected = [0; 12];
+        expected.copy_from_slice(tx.iv.as_bytes());
         for (byte, n) in expected[4..].iter_mut().zip((limit - 1).to_be_bytes()) {
             *byte ^= n;
         }
         assert_eq!(last, expected);
         for _ in 0..2 {
-            assert!(matches!(tx.nonce(), Err(Error::Exhausted)));
+            assert!(matches!(tx.send_nonce(ALERT), Err(Error::Exhausted)));
             assert_eq!(tx.sequence, limit);
+        }
+    }
+}
+
+#[test]
+fn control_reserve_cannot_be_used_for_data() {
+    for algorithm in [
+        AeadAlgorithm::Aes128Gcm,
+        AeadAlgorithm::Aes256Gcm,
+        AeadAlgorithm::ChaCha20Poly1305,
+    ] {
+        let mut tx = keys(algorithm);
+        tx.sequence = tx.send_limit() - 8;
+        let mut out = Vec::new();
+        assert!(matches!(
+            encode(&mut out, Some(&mut tx), DATA, b"x", 0),
+            Err(Error::Exhausted)
+        ));
+        assert!(out.is_empty());
+        for _ in 0..8 {
+            encode(&mut out, Some(&mut tx), ALERT, &[1, 90], 0).unwrap();
+        }
+        assert!(matches!(
+            encode(&mut out, Some(&mut tx), ALERT, &[1, 0], 0),
+            Err(Error::Exhausted)
+        ));
+    }
+}
+
+#[test]
+fn send_limit_below_reserve_leaves_only_control_capacity() {
+    let mut tx = keys(AeadAlgorithm::Aes128Gcm);
+    tx.send_limit = 1;
+    assert_eq!(tx.data_remaining(), 0);
+    assert!(matches!(tx.send_nonce(DATA), Err(Error::Exhausted)));
+    tx.send_nonce(ALERT).unwrap();
+    assert_eq!(tx.data_remaining(), 0);
+    assert!(matches!(tx.send_nonce(ALERT), Err(Error::Exhausted)));
+}
+
+#[test]
+fn receive_limits_are_independent_and_never_wrap() {
+    for algorithm in [
+        AeadAlgorithm::Aes128Gcm,
+        AeadAlgorithm::Aes256Gcm,
+        AeadAlgorithm::ChaCha20Poly1305,
+    ] {
+        let mut rx = keys(algorithm);
+        rx.sequence = (1 << 23) - 1;
+        assert!(!rx.needs_peer_update());
+        rx.receive_nonce().unwrap();
+        assert_eq!(
+            rx.needs_peer_update(),
+            algorithm != AeadAlgorithm::ChaCha20Poly1305
+        );
+        let limit = if algorithm == AeadAlgorithm::ChaCha20Poly1305 {
+            u64::MAX
+        } else {
+            23_726_566
+        };
+        rx.sequence = limit - 1;
+        rx.receive_nonce().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(rx.receive_nonce(), Err(Error::Exhausted)));
+            assert_eq!(rx.sequence, limit);
         }
     }
 }
@@ -114,7 +180,7 @@ fn open_inner(inner: &[u8]) -> Error {
     let mut record = Vec::new();
     header(&mut record, DATA, inner.len() + TAG);
     let mut text = inner.to_vec();
-    let nonce = tx.nonce().unwrap();
+    let nonce = tx.send_nonce(DATA).unwrap();
     let tag = tx.key.seal_in_place(&nonce, &record, &mut text).unwrap();
     record.extend(text);
     record.extend(tag);
@@ -240,5 +306,56 @@ fn failed_trials_do_not_advance_the_handshake_sequence() {
             matches!(decode(packet,Some(&mut receive)),Ok(Fragment::Handshake(data)) if data == b"handshake"[..])
         );
         assert_eq!(receive.sequence, 1);
+    }
+}
+
+#[test]
+fn peer_data_and_update_beyond_the_local_gcm_send_limit() {
+    for algorithm in [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::Aes256Gcm] {
+        let mut peer = keys(algorithm);
+        let mut rx = keys(algorithm);
+        // Start at the former receive cutoff with a peer using §5.5's allowance.
+        peer.send_limit = GCM_RECEIVE_LIMIT;
+        peer.sequence = 1 << 24;
+        rx.sequence = peer.sequence;
+        let mut packet = Vec::new();
+        encode(&mut packet, Some(&mut peer), DATA, b"late", 0).unwrap();
+        assert!(
+            matches!(decode(packet, Some(&mut rx)), Ok(Fragment::Data(data)) if data == b"late"[..])
+        );
+        let mut update = Vec::new();
+        encode(
+            &mut update,
+            Some(&mut peer),
+            HANDSHAKE,
+            &[24, 0, 0, 1, 0],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            decode(update, Some(&mut rx)),
+            Ok(Fragment::Handshake(_))
+        ));
+        rx.update(&AwsLcBackend).unwrap();
+        assert_eq!(rx.sequence, 0);
+        assert!(!rx.needs_peer_update());
+    }
+}
+
+#[test]
+fn secret_iv_matches_the_public_array_for_every_suite() {
+    use kasen_handshake::schedule::record::RecordKeys;
+
+    for (algorithm, hash) in [
+        (AeadAlgorithm::Aes128Gcm, HashAlgorithm::Sha256),
+        (AeadAlgorithm::Aes256Gcm, HashAlgorithm::Sha384),
+        (AeadAlgorithm::ChaCha20Poly1305, HashAlgorithm::Sha256),
+    ] {
+        let secret = TrafficSecret::zeroed(hash);
+        // Keep moving the owned key out of the public record material valid.
+        let RecordKeys { key, iv } = secret.record_keys(&AwsLcBackend, algorithm).unwrap();
+        let protected = secret.record_secrets(&AwsLcBackend, algorithm).unwrap();
+        assert_eq!(key.as_bytes(), protected.key.as_bytes());
+        assert_eq!(iv, protected.iv.as_bytes());
     }
 }

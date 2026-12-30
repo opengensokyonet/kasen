@@ -17,8 +17,17 @@ pub struct UnsupportedHashError {
 pub struct RecordKeys {
     /// AEAD key material.
     pub key: Secret,
-    /// Static IV, XORed with the record sequence number.
+    /// Static IV, XORed with the record sequence number. This array is
+    /// copyable. Use [`TrafficSecret::record_secrets`] for automatic erasure.
     pub iv: [u8; AeadAlgorithm::NONCE_LEN],
+}
+
+/// A record key and static IV that are both erased on drop.
+pub struct RecordSecrets {
+    /// AEAD key material.
+    pub key: Secret,
+    /// Static IV of length [`AeadAlgorithm::NONCE_LEN`].
+    pub iv: Secret,
 }
 
 impl TrafficSecret {
@@ -37,17 +46,28 @@ impl TrafficSecret {
         backend: &C,
         aead: AeadAlgorithm,
     ) -> Result<RecordKeys, UnsupportedHashError> {
+        let keys = self.record_secrets(backend, aead)?;
+        let mut iv = [0; AeadAlgorithm::NONCE_LEN];
+        iv.copy_from_slice(keys.iv.as_bytes());
+        Ok(RecordKeys { key: keys.key, iv })
+    }
+
+    /// Derives the same material as [`Self::record_keys`] while keeping the
+    /// IV in a [`Secret`] throughout derivation and storage.
+    pub fn record_secrets<C: TlsCrypto>(
+        &self,
+        backend: &C,
+        aead: AeadAlgorithm,
+    ) -> Result<RecordSecrets, UnsupportedHashError> {
         let hash = self.record_hash(backend)?;
         let derive = |label: &[u8], len: usize| {
             // All supported AEAD key and IV lengths are in 12..=32.
             let len = ExpandLength::new(len as u8).expect("AEAD key or IV length");
             expand_label(backend, hash, &self.secret, label, &[], len)
         };
-        let mut iv = [0; AeadAlgorithm::NONCE_LEN];
-        iv.copy_from_slice(derive(b"iv", AeadAlgorithm::NONCE_LEN).as_bytes());
-        Ok(RecordKeys {
+        Ok(RecordSecrets {
+            iv: derive(b"iv", AeadAlgorithm::NONCE_LEN),
             key: derive(b"key", aead.key_len()),
-            iv,
         })
     }
 
