@@ -298,3 +298,76 @@ fn offline_native_ssl_policy_with_an_exclusive_test_anchor() {
         "{err:?}"
     );
 }
+
+// OpenSSL fixtures signed by one P-256 root, with serverAuth, digitalSignature
+// and CN=server.test. The leaves are valid Jan through Mar 2027. The SHA-1
+// and name cases share the P-256 control's key. No private keys are needed.
+const P256: &[u8] = include_bytes!("../../tests/data/p256.der");
+const P384: &[u8] = include_bytes!("../../tests/data/p384.der");
+const RSA2048: &[u8] = include_bytes!("../../tests/data/rsa2048.der");
+const RSA1024: &[u8] = include_bytes!("../../tests/data/rsa1024.der");
+const SHA1: &[u8] = include_bytes!("../../tests/data/ecdsa-sha1.der");
+const CN_ONLY: &[u8] = include_bytes!("../../tests/data/cn-only.der");
+const WRONG_SAN: &[u8] = include_bytes!("../../tests/data/wrong-san.der");
+
+#[test]
+fn windows_supplemental_checks() {
+    let target = ServerTarget::from_host_name("SERVER.test.").unwrap();
+    for leaf in [P256, P384, RSA2048, SHA1, RSA1024] {
+        cryptoapi::check_dns_name(&target, leaf).unwrap();
+    }
+    for leaf in [CN_ONLY, WRONG_SAN] {
+        assert!(matches!(
+            cryptoapi::check_dns_name(&target, leaf),
+            Err(VerifyError::Name { .. })
+        ));
+    }
+    for leaf in [P256, P384, RSA2048] {
+        cryptoapi::check_key(x509::spki(leaf).unwrap(), 0).unwrap();
+    }
+    assert!(matches!(
+        cryptoapi::check_key(x509::spki(RSA1024).unwrap(), 0),
+        Err(VerifyError::Policy { .. })
+    ));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn offline_native_signature_strength_and_dns_san() {
+    use crate::fixture::{FixedTime, Schemes};
+    const ROOT: &[u8] = include_bytes!("../../tests/data/policy-ca.der");
+    let mut verifier = PlatformVerifier::from_parts(
+        Schemes,
+        (),
+        FixedTime(1_800_000_000),
+        SpkiDistrustList::<MutexSynchronization>::default(),
+        NoRevocationCheck,
+    )
+    .unwrap()
+    .with_network_fetch_allowed(false);
+    verifier.policy.test_anchor = Some(ROOT);
+    let target = crate::fixture::target();
+    let verify = |leaf: &'static [u8]| {
+        let entries =
+            [leaf, ROOT].map(|der| CertificateEntry::new(Bytes::from_static(der), vec![]).unwrap());
+        verifier.verify_now(&target, &entries)
+    };
+    for leaf in [P256, P384, RSA2048] {
+        let expected = SubjectPublicKey::from_spki(x509::spki(leaf).unwrap()).unwrap();
+        assert_eq!(verify(leaf).unwrap(), expected);
+    }
+    for (case, leaf) in [("ECDSA with SHA-1", SHA1), ("RSA-1024", RSA1024)] {
+        let result = verify(leaf);
+        assert!(
+            matches!(result, Err(VerifyError::Policy { .. })),
+            "{case}: {result:?}"
+        );
+    }
+    for (case, leaf) in [("CN only", CN_ONLY), ("wrong DNS SAN", WRONG_SAN)] {
+        let result = verify(leaf);
+        assert!(
+            matches!(result, Err(VerifyError::Name { .. })),
+            "{case}: {result:?}"
+        );
+    }
+}

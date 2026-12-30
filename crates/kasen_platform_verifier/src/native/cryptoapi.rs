@@ -1,4 +1,4 @@
-use crate::VerifyError;
+use crate::{ServerTarget, VerifyError, x509};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::*;
@@ -25,6 +25,22 @@ mod codes {
     pub(super) const E_FAIL: i32 = 0x80004005u32 as i32;
     pub(super) const E_INVALIDARG: i32 = 0x80070057u32 as i32;
     pub(super) const E_OUTOFMEMORY: i32 = 0x8007000Eu32 as i32;
+    pub(super) const NTE_BAD_LEN: i32 = 0x80090004u32 as i32;
+}
+
+pub(crate) fn check_dns_name(target: &ServerTarget, leaf: &[u8]) -> Result<(), VerifyError> {
+    kasen_handshake::verify::verify_server_name(target, leaf).map_err(|_| VerifyError::Name {
+        code: CERT_E_CN_NO_MATCH,
+    })
+}
+
+pub(crate) fn check_key(spki: &[u8], index: usize) -> Result<(), VerifyError> {
+    match x509::key(spki).ok_or(VerifyError::ChainCertificateMalformed { index })? {
+        x509::Key::Rsa { modulus_bits } if modulus_bits < 2048 => {
+            Err(VerifyError::Policy { code: NTE_BAD_LEN })
+        }
+        _ => Ok(()),
+    }
 }
 
 // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
@@ -104,5 +120,5 @@ fn ssl_policy_failures() {
     check!(Name, 0x800B010F);
     check!(WrongUsage, 0x800B0110, 0x800B0106);
     check!(System, 0x8007000E, 0x80070057, 0x80004005);
-    check!(Policy, 0x800B0105);
+    check!(Policy, 0x800B0105, 0x80096004, 0x80090004);
 }

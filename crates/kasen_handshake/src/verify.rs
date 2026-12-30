@@ -318,6 +318,22 @@ impl fmt::Display for WebPkiError {
 
 impl core::error::Error for WebPkiError {}
 
+/// Checks the DNS subject alternative names of a DER leaf certificate
+/// against `target`. Callers must separately verify the certificate path.
+///
+/// # Errors
+///
+/// Returns [`WebPkiError`] if the leaf cannot be parsed or no DNS name matches.
+pub fn verify_server_name(target: &ServerTarget, leaf: &[u8]) -> Result<(), WebPkiError> {
+    let der = CertificateDer::from(leaf);
+    let cert = EndEntityCert::try_from(&der).map_err(WebPkiError)?;
+    check_dns_name(target, &cert).map_err(WebPkiError)
+}
+
+fn check_dns_name(target: &ServerTarget, cert: &EndEntityCert<'_>) -> Result<(), webpki::Error> {
+    cert.verify_is_valid_for_subject_name(&ServerName::DnsName(target.dns_name().clone()))
+}
+
 /// A certificate given as a trust anchor cannot be read as one.
 #[derive(Debug, Snafu)]
 #[snafu(display("trust anchor {index} invalid"))]
@@ -645,9 +661,7 @@ where
                 source: WebPkiError(error),
             },
         })?;
-        end_entity
-            .verify_is_valid_for_subject_name(&ServerName::DnsName(target.dns_name().clone()))
-            .context(NameSnafu)?;
+        check_dns_name(target, &end_entity).context(NameSnafu)?;
         let mut key = SubjectPublicKey::from_spki(end_entity.subject_public_key_info().as_ref())
             .context(LeafKeySnafu)?;
         key.path = Some(resumption::Path::web_pki(

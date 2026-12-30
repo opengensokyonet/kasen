@@ -93,3 +93,30 @@ fn reject_truncation_trailing_data_and_bad_lengths() {
         assert!(spki(&certificate(&key, &[], &[])).is_none());
     }
 }
+
+#[test]
+fn rsa_strength_counts_significant_modulus_bits() {
+    let wrap = |id: &[u8], bits: &[u8]| {
+        let payload = [&[0][..], bits].concat();
+        tlv(SEQUENCE, &[tlv(SEQUENCE, id), tlv(3, &payload)].concat())
+    };
+    for (prefix, expected) in [(&[0, 0x80][..], 2048), (&[0x7f][..], 2047)] {
+        let modulus = [prefix, &[0xff; 255]].concat();
+        let rsa = tlv(SEQUENCE, &[tlv(2, &modulus), tlv(2, &[1, 0, 1])].concat());
+        let spki = wrap(alg_id::RSA_ENCRYPTION.as_ref(), &rsa);
+        assert_eq!(
+            key(&spki),
+            Some(Key::Rsa {
+                modulus_bits: expected
+            })
+        );
+        assert_eq!(
+            crate::native::cryptoapi::check_key(&spki, 1).is_ok(),
+            expected >= 2048
+        );
+    }
+    let ed = |len| wrap(alg_id::ED25519.as_ref(), &vec![1; len]);
+    assert_eq!(key(&ed(32)), Some(Key::Ed25519));
+    assert_eq!(key(&ed(31)), None);
+    assert_eq!(key(&ed(33)), None);
+}

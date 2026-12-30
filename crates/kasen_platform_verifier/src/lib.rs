@@ -4,7 +4,10 @@
 //!   runs in memory with rustls-webpki's built-in distrust, without CT or
 //!   revocation checking by default. A host can supply a revocation check.
 //! * Windows 10 version 2004 and later use CryptoAPI and the Microsoft root
-//!   store, checking revocation except at the root. CT is not required by default.
+//!   store, checking revocation except at the root. CryptoAPI checks strong
+//!   signatures, and RSA keys must be at least 2048 bits. A matching DNS
+//!   subject alternative name is required even if the common name matches.
+//!   CT is not required by default.
 //! * macOS 15 and later use Security.framework, including Apple's public CT
 //!   policy and its exemptions for administrator and MDM roots.
 //!
@@ -18,7 +21,9 @@
 //! On Windows and macOS the asynchronous interface offloads blocking calls
 //! to the host. Dropping its future stops waiting without joining a running
 //! OS call. The host should bound the blocking queue and concurrency.
-//! Both native platforms default to [`RevocationUnknownPolicy::Allow`].
+//! Windows and macOS request revocation checks under both policies. The
+//! default [`RevocationUnknownPolicy::Allow`] tolerates an unknown status.
+//! On macOS the revocation policy enables both OCSP and CRLs.
 //! Choosing [`RevocationUnknownPolicy::Reject`] with network access disabled
 //! requires cached evidence of revocation status. Linux uses the injected
 //! [`Revocation`] policy regardless of this setting.
@@ -235,7 +240,8 @@ impl<E: std::error::Error + CallsForAlert + 'static> CallsForAlert for VerifyErr
 }
 
 /// Treatment of unknown revocation status on Windows and macOS.
-/// Confirmed revocation always fails verification.
+/// Both policies reject revocation reported by the platform. With network
+/// fetching disabled, the platform may lack evidence of a revocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RevocationUnknownPolicy {
     /// Permit an otherwise valid path under the platform's soft-fail policy.

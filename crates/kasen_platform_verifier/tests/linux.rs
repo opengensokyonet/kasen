@@ -360,3 +360,39 @@ fn native_fixture_has_the_expected_identity_and_validity() {
         },
     );
 }
+
+#[test]
+fn offline_signature_and_dns_san() {
+    isolated("offline_signature_and_dns_san", |dir| {
+        fs::write(
+            dir.join("a1b2c3d4.0"),
+            common::pem(include_bytes!("data/policy-ca.der")),
+        )
+        .unwrap();
+        let (verifier, _) = verifier();
+        let name = ServerTarget::from_host_name("server.test").unwrap();
+        let verify = |der: &[u8]| verifier.verify_now(&name, &[entry(der.to_vec())]);
+        verify(include_bytes!("data/p256.der")).unwrap();
+        verify(include_bytes!("data/p384.der")).unwrap();
+        verify(include_bytes!("data/rsa2048.der")).unwrap();
+        let err = verify(include_bytes!("data/ecdsa-sha1.der")).unwrap_err();
+        assert!(matches!(
+            err,
+            VerifyError::WebPki {
+                source: ChainError::Path { .. }
+            }
+        ));
+        for der in [
+            include_bytes!("data/cn-only.der").as_slice(),
+            include_bytes!("data/wrong-san.der"),
+        ] {
+            let err = verify(der).unwrap_err();
+            assert!(matches!(
+                err,
+                VerifyError::WebPki {
+                    source: ChainError::Name { .. }
+                }
+            ));
+        }
+    });
+}

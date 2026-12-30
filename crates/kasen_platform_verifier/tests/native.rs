@@ -52,3 +52,44 @@ fn peer_cannot_supply_its_own_trust_anchor() {
         assert_eq!(worker.submitted(), 1);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires openssl, Internet access and the live SSL.com revoked certificate"]
+fn macos_rejects_confirmed_revocation_under_both_policies() {
+    use bytes::Bytes;
+    use kasen_handshake::{client::ServerTarget, message::certificate::CertificateEntry};
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    use std::process::Command;
+
+    const HOST: &str = "revoked-rsa-dv.ssl.com";
+    // Only collect the presented chain. Security.framework checks it below.
+    let output = Command::new("openssl")
+        .args(["s_client", "-showcerts", "-servername", HOST, "-connect"])
+        .arg(format!("{HOST}:443"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(&output.stdout)
+        .map(|der| {
+            CertificateEntry::new(Bytes::copy_from_slice(der.unwrap().as_ref()), vec![]).unwrap()
+        })
+        .collect();
+    let target = ServerTarget::from_host_name(HOST).unwrap();
+    let verifier = PlatformVerifier::new(Schemes, ()).unwrap();
+    // Exercise the default before strict evaluation can populate the cache.
+    for verifier in [
+        verifier.clone(),
+        verifier.with_revocation_unknown_policy(RevocationUnknownPolicy::Reject),
+    ] {
+        let err = verifier.verify_now(&target, &chain).unwrap_err();
+        assert!(
+            matches!(err, VerifyError::Revoked { code: -67820 }),
+            "{err:?}"
+        );
+    }
+}

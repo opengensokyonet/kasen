@@ -41,6 +41,8 @@ pub(super) fn check_path<'a>(
     let mut keys = Vec::new();
     for (index, der) in path.into_iter().enumerate() {
         let key = x509::spki(der).ok_or(VerifyError::ChainCertificateMalformed { index })?;
+        #[cfg(windows)]
+        cryptoapi::check_key(key, index)?;
         if distrust.contains(key) {
             return Err(VerifyError::Distrusted { index });
         }
@@ -118,7 +120,9 @@ fn native_error<E: std::error::Error + CallsForAlert + 'static>(
         VerifyError::LeafKey { source } => VerifyError::LeafKey { source },
         VerifyError::System { operation, code } => VerifyError::System { operation, code },
         VerifyError::Join { source } => VerifyError::Join { source },
-        VerifyError::WebPki { .. } => unreachable!("only the Linux verifier runs webpki"),
+        VerifyError::WebPki { .. } => {
+            unreachable!("only Linux delegates path validation to webpki")
+        }
     }
 }
 

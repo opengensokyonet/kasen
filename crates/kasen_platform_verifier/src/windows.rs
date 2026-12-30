@@ -118,6 +118,7 @@ impl Store {
     fn chain(
         &self,
         leaf: &Certificate,
+        leaf_key: x509::Key,
         now: UtcDateTime,
         policy: NativePolicy,
     ) -> Result<Chain, VerifyError> {
@@ -127,6 +128,13 @@ impl Store {
             dwHighDateTime: (ticks >> 32) as u32,
         };
         let mut usage = szOID_PKIX_KP_SERVER_AUTH.cast_mut();
+        let mut strong = CERT_STRONG_SIGN_PARA {
+            cbSize: size_of::<CERT_STRONG_SIGN_PARA>() as u32,
+            dwInfoChoice: CERT_STRONG_SIGN_OID_INFO_CHOICE,
+            Anonymous: CERT_STRONG_SIGN_PARA_0 {
+                pszOID: szOID_CERT_STRONG_SIGN_OS_1.cast_mut(),
+            },
+        };
         let params = CERT_CHAIN_PARA {
             cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
             RequestedUsage: CERT_USAGE_MATCH {
@@ -137,6 +145,13 @@ impl Store {
                 },
             },
             dwUrlRetrievalTimeout: policy.timeout_ms.get(),
+            pStrongSignPara: &mut strong,
+            // OS_1 knows RSA and ECDSA key sizes. For a validated 32-byte
+            // Ed25519 SPKI skip only the leaf size check, never the signature.
+            dwStrongSignFlags: match leaf_key {
+                x509::Key::Ed25519 => CERT_CHAIN_STRONG_SIGN_DISABLE_END_CHECK_FLAG,
+                _ => 0,
+            },
             ..Default::default()
         };
         let mut flags = CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
@@ -156,7 +171,11 @@ impl Store {
         let mut result = ptr::null_mut();
         // SAFETY: the leaf and store remain live throughout the synchronous
         // call. The input-only usage array points at one static terminated
-        // OID. The time, sized parameters and output slot are live locals.
+        // OID. pStrongSignPara borrows the sized local strong until return.
+        // Its discriminator selects pszOID, a static NUL-terminated string.
+        // CryptoAPI only reads these OIDs despite the mutable pointer types
+        // and retains neither parameter structure. The time and writable
+        // output slot are live locals. Chain owns the successful result.
         if unsafe {
             CertGetCertificateChain(
                 handle,
@@ -236,6 +255,11 @@ impl Chain {
         // SAFETY: self owns the context and all nested arrays until these
         // borrows end. CryptoAPI supplies cChain pointers, leaf chain first.
         let context = unsafe { self.0.as_ref() };
+        if context.TrustStatus.dwErrorStatus & CERT_TRUST_HAS_WEAK_SIGNATURE != 0 {
+            return Err(VerifyError::Policy {
+                code: TRUST_E_CERT_SIGNATURE,
+            });
+        }
         if context.cChain == 0 || context.rgpChain.is_null() {
             return Err(missing());
         }
@@ -279,8 +303,13 @@ pub(super) fn verify(
     for (i, der) in rest.iter().enumerate() {
         store.add(der, i + 1)?;
     }
-    let chain = store.chain(&leaf, now, policy)?;
+    let key = x509::spki(first)
+        .and_then(x509::key)
+        .ok_or(VerifyError::Malformed { index: 0 })?;
+    let chain = store.chain(&leaf, key, now, policy)?;
     chain.check_ssl(target, policy.revocation_unknown)?;
+    // The native SSL policy can fall back to the subject common name.
+    native::cryptoapi::check_dns_name(target, first)?;
     native::check_path(chain.path()?, distrust)
 }
 

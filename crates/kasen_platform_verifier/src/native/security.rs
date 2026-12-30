@@ -1,4 +1,4 @@
-use crate::VerifyError;
+use crate::{RevocationUnknownPolicy, VerifyError};
 
 #[cfg(target_os = "macos")]
 use objc2_security::*;
@@ -10,6 +10,9 @@ use codes::*;
 #[cfg(not(target_os = "macos"))]
 #[allow(non_upper_case_globals)]
 mod codes {
+    pub(super) const kSecRevocationUseAnyAvailableMethod: usize = 3;
+    pub(super) const kSecRevocationRequirePositiveResponse: usize = 8;
+    pub(super) const kSecRevocationNetworkAccessDisabled: usize = 16;
     pub(super) const errSecAllocate: i32 = -108;
     pub(super) const errSecCertificateExpired: i32 = -67818;
     pub(super) const errSecCertificateNotValidYet: i32 = -67819;
@@ -29,6 +32,29 @@ mod codes {
     pub(super) const errSecParam: i32 = -50;
     pub(super) const errSecSSLBadExtendedKeyUsage: i32 = -67629;
     pub(super) const errSecTrustNotAvailable: i32 = -25245;
+}
+
+pub(crate) fn revocation_flags(unknown: RevocationUnknownPolicy, network_allowed: bool) -> usize {
+    let mut flags = kSecRevocationUseAnyAvailableMethod;
+    if unknown == RevocationUnknownPolicy::Reject {
+        flags |= kSecRevocationRequirePositiveResponse;
+    }
+    if !network_allowed {
+        flags |= kSecRevocationNetworkAccessDisabled;
+    }
+    flags
+}
+
+#[test]
+fn revocation_checks_are_independent_of_soft_fail_and_network_access() {
+    use RevocationUnknownPolicy::{Allow, Reject};
+    let methods = kSecRevocationUseAnyAvailableMethod;
+    let strict = methods | kSecRevocationRequirePositiveResponse;
+    let offline = kSecRevocationNetworkAccessDisabled;
+    assert_eq!(revocation_flags(Allow, true), methods);
+    assert_eq!(revocation_flags(Allow, false), methods | offline);
+    assert_eq!(revocation_flags(Reject, true), strict);
+    assert_eq!(revocation_flags(Reject, false), strict | offline);
 }
 
 // CFAbsoluteTime is seconds since 2001-01-01 UTC.

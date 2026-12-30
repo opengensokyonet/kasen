@@ -48,25 +48,7 @@ pub(super) fn verify(
         inputs.push(cert);
     }
     let certificates = CFArray::from_retained_objects(&inputs);
-    let name = CFString::from_str(target.host_name());
-    // SAFETY: the host name is a live CFString and true requests server SSL.
-    let ssl = unsafe { SecPolicy::new_ssl(true, Some(&name)) };
-    let mut policies = vec![ssl];
-    if policy.revocation_unknown == RevocationUnknownPolicy::Reject {
-        let mut flags = kSecRevocationUseAnyAvailableMethod | kSecRevocationRequirePositiveResponse;
-        if !policy.allowed {
-            flags |= kSecRevocationNetworkAccessDisabled;
-        }
-        // SAFETY: flags contain a supported method and only documented
-        // revocation options. The returned policy owns its Create reference.
-        let revocation =
-            unsafe { SecPolicy::new_revocation(flags) }.ok_or(VerifyError::System {
-                operation: "SecPolicyCreateRevocation",
-                code: 0,
-            })?;
-        policies.push(revocation);
-    }
-    let policies = CFArray::from_retained_objects(&policies);
+    let policies = server_policies(target, policy)?;
     let mut raw = ptr::null_mut();
     // SAFETY: certificates is a nonempty array of SecCertificate, leaf
     // first, policies holds only SecPolicy objects and the output slot is writable.
@@ -141,4 +123,32 @@ pub(super) fn verify(
         }),
         distrust,
     )
+}
+
+fn server_policies(
+    target: &ServerTarget,
+    policy: NativePolicy,
+) -> Result<CFRetained<CFArray<SecPolicy>>, VerifyError> {
+    let name = CFString::from_str(target.host_name());
+    // SAFETY: the host name is a live CFString and true requests server SSL.
+    let ssl = unsafe { SecPolicy::new_ssl(true, Some(&name)) };
+    let flags = native::security::revocation_flags(policy.revocation_unknown, policy.allowed);
+    // SAFETY: flags select OCSP and CRLs with only documented modifiers.
+    // The returned policy owns its Create reference, and the array retains it.
+    let revocation = unsafe { SecPolicy::new_revocation(flags) }.ok_or(VerifyError::System {
+        operation: "SecPolicyCreateRevocation",
+        code: 0,
+    })?;
+    Ok(CFArray::from_retained_objects(&[ssl, revocation]))
+}
+
+#[test]
+fn default_policy_attaches_revocation_to_ssl_even_offline() {
+    let verifier = PlatformVerifier::new(crate::fixture::Schemes, ()).unwrap();
+    let target = crate::fixture::target();
+    for allowed in [true, false] {
+        let policy = verifier.clone().with_network_fetch_allowed(allowed).policy;
+        assert_eq!(policy.revocation_unknown, RevocationUnknownPolicy::Allow);
+        assert_eq!(server_policies(&target, policy).unwrap().len(), 2);
+    }
 }

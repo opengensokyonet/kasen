@@ -104,5 +104,47 @@ pub(super) fn spki(der: &[u8]) -> Option<&[u8]> {
     Some(encoded)
 }
 
+// CryptoAPI's strong-signature policy has a 2047-bit RSA floor and no
+// entry for fixed-size Ed25519 leaf keys.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Key {
+    Rsa { modulus_bits: usize },
+    Ed25519,
+    Other,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn key(spki: &[u8]) -> Option<Key> {
+    let mut fields = Reader(Reader(spki).take(SEQUENCE)?);
+    let algorithm = fields.take(SEQUENCE)?;
+    let [0, bits @ ..] = fields.take(3)? else {
+        return None;
+    };
+    fields.done()?;
+    if algorithm == rustls_pki_types::alg_id::ED25519.as_ref() {
+        return (bits.len() == 32).then_some(Key::Ed25519);
+    }
+    // rsaEncryption and id-RSASSA-PSS both encode an RSAPublicKey.
+    let oid = Reader(algorithm).take(6)?;
+    if !matches!(oid, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1 | 10]) {
+        return Some(Key::Other);
+    }
+    let mut bits = Reader(bits);
+    let mut rsa = Reader(bits.take(SEQUENCE)?);
+    bits.done()?;
+    let modulus = match rsa.take(2)? {
+        n @ [0, 128..=255, ..] => &n[1..],
+        n @ [1..=127, ..] => n,
+        _ => return None,
+    };
+    rsa.take(2)?;
+    rsa.done()?;
+    // Reader caps lengths at 24 bits, so the bit count fits in usize.
+    Some(Key::Rsa {
+        modulus_bits: modulus.len() * 8 - modulus.first()?.leading_zeros() as usize,
+    })
+}
+
 #[cfg(test)]
 mod tests;
