@@ -2,13 +2,23 @@
 name = "kasen_platform_verifier"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
 description = "OS-native X.509 certificate chain verification for kasen_handshake"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
 
 [dependencies]
 bytes.workspace = true
-kasen_handshake = { path = "../kasen_handshake", features = ["std"] }
+kasen_handshake = { workspace = true, features = ["std"] }
 nitori_crypto.workspace = true
 nitori_runtime.workspace = true
 nitori_sync.workspace = true

@@ -26,9 +26,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 
 [[package]]
 name = "bytes"
@@ -149,8 +149,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasen"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "kasen_handshake",
+ "kasen_platform_verifier",
+ "kasen_record",
+]
+
+[[package]]
 name = "kasen_handshake"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "hashbrown",
@@ -159,38 +168,38 @@ dependencies = [
  "nitori_crypto",
  "nitori_crypto_aws_lc",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "smallvec",
- "snafu",
  "time",
 ]
 
 [[package]]
 name = "kasen_platform_verifier"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "kasen_handshake",
  "nitori_crypto",
  "nitori_crypto_aws_lc",
  "nitori_runtime",
+ "nitori_snafu",
  "nitori_sync",
  "objc2-core-foundation",
  "objc2-security",
  "openssl-probe",
  "rustls-pki-types",
  "rustls-webpki",
- "snafu",
  "time",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "kasen_record"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -198,9 +207,9 @@ dependencies = [
  "nitori_crypto",
  "nitori_crypto_aws_lc",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "rustls",
- "snafu",
  "time",
 ]
 
@@ -212,17 +221,19 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "nitori_bytes"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b74b7bd898ef179fb17cad7d09cd13f65e5179539b076f7907a8efb5bbd3d8f"
 dependencies = [
  "bytes",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
 name = "nitori_call"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7138fce61f3f75d56bd9c46481bf0d3d2288d2bf0c08c953300bf3c637659637"
 dependencies = [
  "bytes",
  "futures-core",
@@ -233,8 +244,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call_macros"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d0f40728e9e49be3fa4139b9a1b96a212dc1a2c54751f568c74156803f7e853"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -243,54 +255,81 @@ dependencies = [
 
 [[package]]
 name = "nitori_clock"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "431616b45992da6511fc3a37d4e62ea8a1885c5f954e64f5694e3a142ef3ec41"
 
 [[package]]
 name = "nitori_crypto"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbc5dfb60893bc89bc7f2c6ad778554bc6ff6473fc05399b866c14cee0c1fc7"
 dependencies = [
+ "nitori_snafu",
  "smallvec",
- "snafu",
  "zeroize",
 ]
 
 [[package]]
 name = "nitori_crypto_aws_lc"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dee261636fdd244f6fa73fe6fc2ff828a8d2318c82e9894a5f36de2f946f08e7"
 dependencies = [
  "aws-lc-rs",
  "nitori_crypto",
+ "nitori_snafu",
  "rustls-pki-types",
- "snafu",
 ]
 
 [[package]]
 name = "nitori_io"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704c04052f8fafd5405c342ecda84ccd7396362151c11f2d7ec27a137164122e"
 dependencies = [
  "bytes",
  "nitori_call",
+ "nitori_snafu",
  "pin-project-lite",
- "snafu",
 ]
 
 [[package]]
 name = "nitori_runtime"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e48d16c2a0679400148b7e0f814f4aa339acf14554b56aea0a2df8d99412d7b"
 dependencies = [
  "nitori_clock",
- "snafu",
+ "nitori_snafu",
+]
+
+[[package]]
+name = "nitori_snafu"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64ca7496ae6467f1d84102ef193d0a46bd52904a2947bbcf21d53351207064a3"
+dependencies = [
+ "nitori_snafu_derive",
+]
+
+[[package]]
+name = "nitori_snafu_derive"
+version = "0.1.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b86be44f29c5c3f0cd347e56fb6450a0a27517aaf95c4db0c86286dc868c886"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "nitori_sync"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=8e55881480756ffbbaeb5981f125385591b4b219#8e55881480756ffbbaeb5981f125385591b4b219"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47691a1cf6b15f6964087ad766acf662084c180915d11683597c0648296331a4"
 
 [[package]]
 name = "num-conv"
@@ -451,25 +490,6 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
-
-[[package]]
-name = "snafu"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "snafu-derive",
-]
-
-[[package]]
-name = "snafu-derive"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "subtle"

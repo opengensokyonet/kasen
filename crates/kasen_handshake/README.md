@@ -1,158 +1,114 @@
 # kasen_handshake
 
-TLS 1.3 handshake messages, extensions, key schedule and handshakes for
-QUIC and TLS record streams.
+TLS 1.3 handshake messages, extensions, type-state key schedule, certificate verification, and client/server handshakes shared by QUIC and TLS record transports.
 
-The default [`profile::QuicProfile`] implements TLS 1.3 ([RFC 9846]) as QUIC version 1 uses it
-([RFC 9001]): handshake messages travel in CRYPTO frames, without the
-TLS record layer, and the handshake hands traffic secrets to QUIC packet
-protection.
+> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Requires nightly Rust (`impl_trait_in_assoc_type`). Also re-exported as `kasen::handshake` from [`kasen`](https://docs.rs/kasen).
 
-[`profile::RecordProfile`] selects the record transport rules. The
-`kasen_record` crate supplies record framing, protection, alerts and the
-authenticated application stream. Client certificate authentication and
-byte-limited early data are opt-in. The two transports need distinct
-resumption scopes.
+## Role in the TLS stack
 
-It builds without the standard library, with `alloc`. The default `std`
-feature adds `clock::SystemClock`, which reads the system's clock, and turns
-on the `std` features of `nitori_call`, `nitori_io` and `nitori_sync`. The
-repository checks it on `x86_64-unknown-none`, a target without the standard
-library that has 64-bit atomics.
+`kasen_handshake` is the transport-independent core of `kasen`. It owns TLS 1.3 ([RFC 9846](https://www.rfc-editor.org/rfc/rfc9846.html)) message codecs, extensions, transcript and key-schedule derivation, server certificate verification, and both client and server handshake state machines, without embedding TLS record framing or QUIC packet protection.
 
-## Modules
+## Two transport profiles
 
-- [`message`]: handshake messages, collected whole from the byte stream
-  of an encryption level, with a reader and a writer for each type.
-- [`extension`]: the extensions of those messages.
-- [`schedule`]: the transcript and the key schedule as one chain of
-  values, for the [`role`] of a server and of a client, over a backend
-  with the capabilities of [`crypto::TlsCrypto`].
-- [`code_point`]: code point lists, such as cipher suites and groups.
-- [`cipher_suite`], [`version`], [`alert`]: cipher suites, protocol
-  versions and alert descriptions.
-- [`vector`]: failures shared by the length-prefixed fields.
-- [`clock`]: the current time, as a capability.
-- [`key_log`]: the secrets of a handshake, for debugging tools, as a
-  capability that logs nothing by default.
-- [`client_auth`] provides client identities and server policies for
-  handshake-time client authentication over TLS records.
-- [`verify`]: verification of a server's certificate chain, with
-  rustls-webpki and Certificate Transparency.
-- [`server`], [`client`]: the capabilities each role's handshake
-  consults, such as the choice of parameters and what a ClientHello
-  offers, with implementations for plain Web connections; each role's
-  handshake as one function, [`server::handshake`](fn@server::handshake)
-  and [`client::handshake`](fn@client::handshake); and the checks each makes.
-- [`handshake`]: what the two functions share: what they ask of the host,
-  and how a handshake ends and fails.
-- [`crypto_stream`]: the CRYPTO streams a handshake reads and writes at
-  the current encryption level.
-- [`resumption`]: what partitions session tickets.
+A single handshake implementation serves two transport profiles selected statically via `profile::TransportProfile`:
 
-## Messages
+| Profile | Consumer | Handshake transport | Secrets & post-handshake handling |
+| --- | --- | --- | --- |
+| `profile::QuicProfile` | QUIC stacks (such as `sakuya`) calling `client::handshake` and `server::handshake` directly | Handshake messages carried in QUIC CRYPTO frames ([RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)), with no TLS record layer and empty legacy session IDs | Installs 0-RTT, Handshake, and 1-RTT traffic secrets into the QUIC connection through `ClientConnection` / `ServerConnection` (`nitori_call::LentAccess`) |
+| `profile::RecordProfile` | TLS record streams via [`kasen_record`](https://docs.rs/kasen_record) (`connect` / `accept`) | Handshake messages framed inside TLS 1.3 records ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html)) | Hands 1-RTT secrets and a `TicketReception` handler to `kasen_record::TlsStream`, which handles alerts, `KeyUpdate`, and post-handshake `NewSessionTicket` records on its read path |
 
-The code points are the cipher suites with their hash and AEAD, the
-extension types, the handshake types, the alert descriptions and the
-protocol versions. The handshake messages, each with its extensions, are
-ClientHello, ServerHello and HelloRetryRequest, EncryptedExtensions,
-CertificateRequest, Certificate with X.509 certificates or a raw public key,
-CertificateVerify, Finished, EndOfEarlyData, NewSessionTicket, KeyUpdate, and the message_hash message of
-the transcript.
+The two transports require distinct `resumption::ResumptionScope` values so tickets issued over one transport cannot be replayed across the other.
 
-A whole handshake message is collected from the bytes of an encryption level,
-under a limit for each message type; collecting it is a `nitori_call`
-operation. The contents of each message, once
-[`message::codec::read_handshake_message`] has collected it whole from its
-CRYPTO stream, are read and written by synchronous functions in the `codec`
-module of their type. The readers run on the bytes of a whole message, a
-[`bytes::Buf`] that splits with [`nitori_bytes::SplitTo`] such as `&[u8]` or
-`Bytes`, and their variable-length fields are pieces of those bytes, without
-copying. The writers encode the decoded fields into a [`bytes::BufMut`].
-`encoded_len` methods compute lengths without writing. A recognized extension
-in a message that may not carry it is rejected, and unknown extensions are
-kept. Each read failure answers the TLS alert it calls for through `alert`.
+## Installation
 
-For the original bytes, including the handshake header, use
-[`message::HandshakeMessage::encoded`]. Writing a decoded message reproduces
-those bytes only when decoding preserved every field unchanged. In a
-ClientHello, the reader skips unknown name types in the `server_name` (SNI)
-extension. The writer includes only the host name and omits the extension
-if there was none. In a NewSessionTicket, the reader caps `ticket_lifetime`
-at seven days and the writer uses that capped value.
+Default features (`std`, enabling `clock::SystemClock` and `std` support in `nitori_call`, `nitori_io`, `nitori_sync`, and `time`):
 
-## Key schedule
+```toml
+[dependencies]
+kasen_handshake = "0.1.0-alpha.1"
+```
 
-The transcript and key schedule form one chain of values that move, with the
-role of a server or a client as a type parameter. Each step consumes the one
-before: the Handshake traffic secrets need the ServerHello, the 1-RTT secrets
-need the server's Finished, and a client reads the server's Finished only after
-the server has authenticated with a certificate or with the PSK it accepted.
+For `no_std + alloc` targets (checked in CI on `x86_64-unknown-none`, which provides 64-bit atomics):
 
-The chain begins inside the crate: the transcript, the Early Secrets and a
-client's steps up to the server's authentication take any bytes, so a
-handshake outside the crate reaches the chain only through the checks, from a
-server's Handshake Secret and from a client's authenticated server on.
+```toml
+[dependencies]
+kasen_handshake = { version = "0.1.0-alpha.1", default-features = false }
+```
 
-The chain derives, over a backend with the capabilities of `nitori_crypto`:
+## Configuration and certificate verification entry points
 
-- the traffic secrets for QUIC packet protection, each with the hash of its
-  suite;
-- the Finished messages and PSK binders;
-- the 0-RTT secrets;
-- the exporter and the PSKs of tickets.
+- **Client configuration** (`client::handshake::ClientHandshakeConfiguration`):
+  - Cryptographic backend implementing `crypto::TlsCrypto` (for example `nitori_crypto_aws_lc::AwsLcBackend`).
+  - Cipher suite and key-share offering (`client::offering::PreferenceOffering`).
+  - Session ticket store (`client::ticket::TakeOnceTicketMap`).
+  - Server target (`client::ServerTarget`) and optional ALPN list (`extension::alpn::ProtocolNameList`).
+  - Wall-clock capability (`clock::SystemClock` with `std`, or `clock::ManualClock` / custom `clock::Clock`).
+  - Certificate verifier implementing `verify::CertificateVerifier`: use `verify::WebPkiVerifier` (with optional RFC 6962 Certificate Transparency policy) for host-managed trust anchors, or [`kasen_platform_verifier::PlatformVerifier`](https://docs.rs/kasen_platform_verifier) for OS-native trust stores on Linux, Windows, and macOS.
+- **Server configuration** (`server::handshake::ServerHandshakeConfiguration`):
+  - Cipher suite and group selection (`server::choice::PreferenceTable`).
+  - Ticket issuance and optional 0-RTT replay policy (`server::ticket::ZeroRttOnceTicketTable`).
+  - SNI and ALPN routing (`server::targets::SniTargets`).
+  - Certificate chain and signing key (`server::identity::CertifiedKey`).
+  - ClientHello layer hook (`server::layers::PassThroughLayers` when not unwrapping outer ECH layers).
+- **Shared state and concurrency**:
+  - Built-in shared stores (`PreferenceOffering`, `TakeOnceTicketMap`, `ZeroRttOnceTicketTable`, `ManualClock`, trust/distrust lists) are parameterized over `nitori_sync::Synchronization`—choose `RefCellSynchronization` for single-threaded / `no_std` hosts or `MutexSynchronization` with `std`.
 
-## Handshake functions
+## Key lifecycle and design boundaries
 
-[`server::handshake`](fn@server::handshake) runs a server's handshake to the
-last session ticket it issues, and [`client::handshake`](fn@client::handshake) a
-client's, which goes on to keep the tickets it receives until the connection
-closes. Each takes the connection, lent on every poll, and a configuration of
-the backend, the role's capabilities and the host's observers. The connection
-gets the keys of a level before the handshake moves to it, each once the
-messages that must precede it are written or checked.
+### Client QUIC handshake task lifetime
 
-Before anything is read or written, the function checks what the host set up:
-whether the receive windows hold the longest message the limits allow, whether
-the first ClientHello can still be had, and whether there is something to
-offer. A mistake gives the connection and the configuration back. Every later
-failure closes the connection, unless it has closed already. A server holds back
-the client's 1-RTT secret until it has verified the client's Finished, and
-admits 0-RTT only when the handshake, the connection and its ticket policy all
-agree.
+`client::handshake(io, config)` **does not return as soon as the 1-RTT handshake completes**. After completing the handshake and installing 1-RTT keys, it continues reading the 1-RTT CRYPTO stream to store post-handshake `NewSessionTicket` messages until the connection closes (`Ok(())` means the handshake completed **and** the connection has since closed).
 
-While a function waits for a service outside the connection, such as a
-signature or the verification of a certificate, it also waits for the
-connection to close, and then ends without the answer, dropping the service's
-future. A function of the application's own waits for `poll_closing` of the
-connection beside its services in the same way.
+- **Do not** `.await` `client::handshake(...)` as a connection-established barrier—doing so deadlocks any application waiting for the connection to become usable.
+- Run `client::handshake(...)` concurrently with the QUIC connection driver and application tasks, and wait on the transport's own established signal to begin application traffic.
+- By contrast, `server::handshake(io, config)` completes once the server finishes the handshake and emits its configured session tickets.
 
-The functions are written with public items alone: the messages, the checks in
-[`server::hello`], [`server::selection`], [`server::resumption`] and
-[`client::checks`], and the key schedule those lead to. A handshake that needs
-another order is a function of the application's own over the same items.
+### Configuration checks vs connection closure
 
-Over records, [`client::handshake::record_handshake_with_auth`] presents
-a configured client identity only after verifying the server's Finished.
-[`server::handshake::record_handshake_with_auth`] requests either optional
-or mandatory authentication. The caller verifies the client chain and
-returns its leaf key. The handshake verifies possession of the key and
-the client's Finished before returning the chain. Configuring a client
-identity or server client authentication policy disables PSK resumption on
-that side because tickets do not bind client identities.
+Before reading or writing any bytes, both `client::handshake` and `server::handshake` validate host configuration (receive window capacity, offered parameters, and initial message state). Invalid configuration returns `RunHandshakeError::Configuration` carrying both `io` and `config` back to the caller; any later protocol or transport failure closes the connection and returns `RunHandshakeError::Handshake`.
 
-The functions do not yet open encrypted ClientHello layers.
+### Client authentication and resumption
 
-## Shared state
+Handshake-time client certificate authentication is available over record transports (`client::handshake::record_handshake_with_auth` and `server::handshake::record_handshake_with_auth`, wrapped by `kasen_record`). Configuring a client identity or server client-auth policy disables PSK resumption on that side because session tickets do not bind client identities.
 
-The ready-made capabilities that connections share through `&self`, such as
-the ticket stores of both roles, the memory of retried groups, the trust
-anchors, the distrusted keys, the CT log list and the manual clock, name no
-lock: each keeps its state in the wrapper of a `nitori_sync::Synchronization`
-family that the host chooses, `RefCellSynchronization` on one thread or, with
-the `std` feature, `MutexSynchronization`. Those that keep a hash table also
-take its hasher as a type parameter, `S: BuildHasher + Default`; none of their
-keys is chosen by the peer.
+### Type-state key schedule
 
-[RFC 9846]: https://www.rfc-editor.org/rfc/rfc9846.html
-[RFC 9001]: https://www.rfc-editor.org/rfc/rfc9001.html
+**Conceptual example** — `schedule` enforces TLS 1.3 key derivation order at compile time: each transition consumes the prior secret and carries the running transcript hash. In a real handshake, every sent or received message must be added verbatim (`server_hello_bytes` is the exact encoded `ServerHello`, and subsequent handshake messages are fed via `add` before `server_finished` / `client_finished`):
+
+```rust
+use kasen_handshake::{
+    crypto::TlsCrypto,
+    message::HandshakeMessage,
+    schedule::Authenticated,
+    server::selection::{ServerEarlySecret, ServerKeyAgreement},
+};
+
+fn drive_server_keys<C: TlsCrypto + Clone>(
+    early: ServerEarlySecret<C, ()>,
+    agreement: ServerKeyAgreement,
+    server_hello_bytes: &[u8],
+    encrypted_extensions_bytes: &[u8],
+    client_finished: &HandshakeMessage,
+) {
+    let handshake = early
+        .server_hello(agreement, server_hello_bytes)
+        .handshake
+        .add(encrypted_extensions_bytes);
+    // In a full (non-PSK) handshake, Certificate and CertificateVerify are also added before server_finished().
+    let (master, _, _) = handshake.server_finished();
+    let _ = master.client_finished(client_finished);
+}
+
+fn drive_client_keys<C: TlsCrypto + Clone>(
+    authenticated: Authenticated<C>,
+    server_finished: &HandshakeMessage,
+) {
+    if let Ok(verified) = authenticated.server_finished(server_finished) {
+        let _ = verified.main.client_finished();
+    }
+}
+```
+
+For full runnable handshake tests using only the public API, see `crates/kasen_handshake/tests/handshake_functions.rs` and `crates/kasen_handshake/tests/external_handshake.rs` in the repository.
+
+See [docs.rs/kasen_handshake](https://docs.rs/kasen_handshake) for full module and API documentation.

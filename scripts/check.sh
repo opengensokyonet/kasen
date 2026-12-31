@@ -7,7 +7,8 @@
 #   fmt             cargo fmt --all --check
 #   clippy          workspace, all targets, default features and --all-features, -D warnings
 #   no_std          for each package whose src/lib.rs declares no_std (scripts/no_std_packages.py):
-#                   clippy on x86_64-unknown-none --no-default-features
+#                   clippy on x86_64-unknown-none --no-default-features, plus kasen --features record
+#   doc             workspace --all-features --no-deps, RUSTDOCFLAGS="-D warnings"
 #   test            workspace --all-targets and --doc, default and --all-features
 #
 # Environment (read by cargo, not set here): CARGO_NET_OFFLINE, CARGO_BUILD_JOBS,
@@ -54,6 +55,8 @@ run "clippy --all-features" cargo clippy --locked --workspace --all-targets --al
 for package in $no_std_packages; do
   run "no_std: $package" cargo clippy --locked -p "$package" --target x86_64-unknown-none --no-default-features -- -D warnings
 done
+run "no_std: kasen --features record" cargo clippy --locked -p kasen --target x86_64-unknown-none --no-default-features --features record -- -D warnings
+run "doc" env RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 run "test" cargo test --locked --workspace --all-targets
 run "test --all-features" cargo test --locked --workspace --all-targets --all-features
 run "doctest" cargo test --locked --workspace --doc

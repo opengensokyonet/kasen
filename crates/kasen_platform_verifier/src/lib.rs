@@ -1,51 +1,108 @@
-//! Server certificate verification using the platform trust policy.
+//! OS-native TLS server certificate verification for `kasen_handshake`.
 //!
-//! * Linux reads a snapshot of the system CA files at construction. Verification
-//!   runs in memory with rustls-webpki's built-in distrust, without CT or
-//!   revocation checking by default. A host can supply a revocation check.
-//! * Windows 10 version 2004 and later use CryptoAPI and the Microsoft root
-//!   store, checking revocation except at the root. CryptoAPI checks strong
-//!   signatures, and RSA keys must be at least 2048 bits. A matching DNS
-//!   subject alternative name is required even if the common name matches.
-//!   CT is not required by default.
-//! * macOS 15 and later use Security.framework, including Apple's public CT
-//!   policy and its exemptions for administrator and MDM roots.
+//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! before stability. Requires `std`, supports Linux, Windows, and macOS only
+//! (other targets fail to compile), and requires nightly Rust on Windows and
+//! macOS (`impl_trait_in_assoc_type`). Also re-exported as
+//! `kasen::platform_verifier` from the [`kasen`](https://docs.rs/kasen)
+//! umbrella crate when its `platform-verifier` feature is enabled.
 //!
-//! For a host-managed public root set with uniform CT enforcement use
+//! # Platform behavior
+//!
+//! - **Linux** (`#![forbid(unsafe_code)]`): reads a snapshot of the system CA
+//!   files at construction. Verification runs in memory with
+//!   `rustls-webpki`'s built-in distrust, without Certificate Transparency or
+//!   revocation checking by default. A host can supply a [`Revocation`]
+//!   implementation.
+//! - **Windows** (Windows 10 version 2004 and later): uses CryptoAPI and the
+//!   Microsoft root store, checking revocation except at the root. CT is not
+//!   required by default.
+//! - **macOS** (macOS 15 and later): uses `Security.framework`, including
+//!   Apple's public CT policy and its exemptions for administrator and MDM
+//!   roots.
+//!
+//! For a host-managed public root set with uniform CT enforcement, use
 //! [`kasen_handshake::verify::WebPkiVerifier`] with a CT policy instead.
+//!
+//! # Trust lifecycle and blocking work
+//!
 //! All platforms accept DNS targets and check the selected path's SPKIs.
-//! Before PSK resumption, the verifier checks those keys again. Linux
-//! also checks that the selected anchor remains trusted. On Windows and
-//! macOS call [`PlatformVerifier::reload`] after changes to system trust
-//! to invalidate tickets across all clones. There is no OS store monitor.
+//! Before PSK resumption, the verifier checks those keys again; Linux also
+//! checks that the selected anchor remains trusted. On Windows and macOS,
+//! call [`PlatformVerifier::reload`] after changes to system trust to
+//! invalidate tickets across all clones (there is no OS store monitor).
+//!
 //! On Windows and macOS the asynchronous interface offloads blocking calls
-//! to the host. Dropping its future stops waiting without joining a running
-//! OS call. The host should bound the blocking queue and concurrency.
-//! Windows and macOS request revocation checks under both policies. The
-//! default [`RevocationUnknownPolicy::Allow`] tolerates an unknown status.
-//! On macOS the revocation policy enables both OCSP and CRLs.
+//! to the host via [`nitori_runtime::SpawnBlocking`]. Dropping its future
+//! stops waiting without joining a running OS call; the host should bound
+//! the blocking queue and concurrency.
+//!
+//! Both native platforms default to [`RevocationUnknownPolicy::Allow`].
 //! Choosing [`RevocationUnknownPolicy::Reject`] with network access disabled
 //! requires cached evidence of revocation status. Linux uses the injected
 //! [`Revocation`] policy regardless of this setting.
+//!
+//! # Linux root discovery
 //!
 //! On Linux, setting either `SSL_CERT_FILE` or `SSL_CERT_DIR` selects only
 //! the explicit sources. Directories are colon-separated and non-recursive.
 //! Without overrides the system bundle takes precedence over directories.
 //! Directory entries must have OpenSSL hash names such as `0123abcd.0`.
 //! Only point these sources at trusted CA material. Unusable PEM sections
-//! and vanished directory entries are skipped. Other I/O errors fail the load.
+//! and vanished directory entries are skipped; other I/O errors fail the
+//! load with [`LoadRootsError`].
+//!
+//! # Examples
+//!
+//! Constructing a verifier with custom network-fetch and revocation policies:
 //!
 //! ```
-//! use kasen_platform_verifier::{LoadRootsError, PlatformVerifier};
+//! use kasen_platform_verifier::{
+//!     LoadRootsError, PlatformVerifier, RevocationUnknownPolicy,
+//! };
 //! use nitori_crypto::{Hash, SignatureVerify};
 //! use nitori_runtime::SpawnBlocking;
+//! use std::num::NonZeroU32;
 //!
-//! fn verifier<C: Hash + SignatureVerify + Sync, B: SpawnBlocking>(backend: C, pool: B)
-//!     -> Result<PlatformVerifier<C, B>, LoadRootsError>
-//! {
+//! fn verifier<C: Hash + SignatureVerify + Sync, B: SpawnBlocking>(
+//!     backend: C,
+//!     pool: B,
+//! ) -> Result<PlatformVerifier<C, B>, LoadRootsError> {
 //!     Ok(PlatformVerifier::new(backend, pool)?
-//!         .with_network_fetch_allowed(false))
+//!         .with_network_fetch_allowed(false)
+//!         .with_revocation_unknown_policy(RevocationUnknownPolicy::Allow)
+//!         .with_url_retrieval_timeout_ms(const { NonZeroU32::new(5_000).unwrap() }))
 //! }
+//! ```
+//!
+//! Passing `PlatformVerifier` into `ClientHandshakeConfiguration` for a TLS 1.3
+//! handshake (see `crates/kasen_platform_verifier/tests/handshake.rs` for a
+//! full runnable handshake test):
+//!
+//! ```rust,ignore
+//! use kasen_handshake::{
+//!     client::{ServerTarget, handshake::ClientHandshakeConfiguration},
+//!     clock::SystemClock,
+//! };
+//! use kasen_platform_verifier::PlatformVerifier;
+//! use nitori_crypto_aws_lc::AwsLcBackend;
+//!
+//! let verifier = PlatformVerifier::new(AwsLcBackend, blocking_pool)?;
+//! // After system CA updates, refresh roots and invalidate prior resumption tickets:
+//! verifier.reload()?;
+//!
+//! let config = ClientHandshakeConfiguration {
+//!     backend: AwsLcBackend,
+//!     offering,
+//!     tickets,
+//!     verifier,
+//!     clock: SystemClock,
+//!     key_log: (),
+//!     protocol_configuration: (),
+//!     target: ServerTarget::from_host_name("example.com")?,
+//!     application_protocols: None,
+//!     settings: Default::default(),
+//! };
 //! ```
 
 #![warn(missing_docs)]
