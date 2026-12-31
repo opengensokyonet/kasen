@@ -72,7 +72,7 @@ pub(super) enum Early<B: Aead> {
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     pub(super) fn offer(
         &mut self,

@@ -33,6 +33,7 @@ use crate::{
     alert::AlertDescription, client::ServerTarget, clock::ManualClock,
     message::certificate::CertificateEntry,
 };
+use alloc::{vec, vec::Vec};
 use bytes::Bytes;
 use core::error::Error as _;
 use core::time::Duration;

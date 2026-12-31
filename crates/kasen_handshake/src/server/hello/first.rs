@@ -3,10 +3,6 @@
 //! [`read_first_client_hello`] is a `nitori_call` operation: `#[call]`
 //! generates [`ReadFirstClientHello`] and its extension trait.
 
-// The generated items have no documentation comments; the module
-// documentation above describes them.
-#![allow(missing_docs)]
-
 use super::offers_tls13;
 use crate::{
     alert::{AlertDescription, CallsForAlert},

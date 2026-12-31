@@ -7,6 +7,7 @@ use crate::{
     extension::alpn::codec::ReadSelectedProtocolError,
     test_support::{concat, extension, message, vector},
 };
+use alloc::vec::Vec;
 
 fn read(
     extensions: &[u8],

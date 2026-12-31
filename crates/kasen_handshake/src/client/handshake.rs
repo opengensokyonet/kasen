@@ -12,10 +12,6 @@
 //! [`TicketReception`] to the record layer for post-handshake messages.
 //! [`check_configuration`] prepares the offer before either handshake.
 
-// The items `#[capability]` generates have no documentation comments; the
-// traits describe their methods.
-#![allow(missing_docs)]
-
 use crate::{
     client::{
         ServerTarget,

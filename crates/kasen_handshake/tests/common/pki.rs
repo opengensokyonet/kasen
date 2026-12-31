@@ -13,7 +13,7 @@ use kasen_handshake::{
 use nitori_crypto::{SignatureScheme, SigningKey};
 use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
 use nitori_sync::MutexSynchronization;
-use std::sync::Arc;
+use std::{sync::Arc, vec, vec::Vec};
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];

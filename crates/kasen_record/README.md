@@ -22,6 +22,10 @@ nitori_sync = "0.1.0-alpha.2"
 
 For `no_std + alloc`, disable default features on `kasen_handshake` (`default-features = false`) and supply a custom `Clock` and `RefCellSynchronization` instead of `SystemClock` and `MutexSynchronization`.
 
+## Transport requirements
+
+The transport must implement `Read<Metadata = ()> + Write<(), Report = ()> + Flush` on its receiver family. TLS splits and combines byte segments and interleaves control records, so transport metadata and reports cannot be matched to individual plaintext reads and writes.
+
 ## Quick start
 
 **Integration excerpt** — caller supplies a `nitori_io` duplex transport `io` and a `CertificateVerifier` `verifier` (such as `kasen_platform_verifier::PlatformVerifier` or `kasen_handshake::verify::WebPkiVerifier`). This negotiates an explicit custom ALPN (`example/echo`), exchanges a fixed 4-byte `ping`/`pong` message using `read_exact` (a single `read` returns only one available segment rather than a whole message), and confirms mutual `close_notify` EOF:
@@ -56,7 +60,7 @@ use nitori_sync::MutexSynchronization;
 async fn connect_echo<I, V>(io: I, verifier: V) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     <I::Family as Read>::Error: std::error::Error + 'static,
     <I::Family as Write<()>>::Error: std::error::Error + 'static,
     <I::Family as Flush>::Error: std::error::Error + 'static,

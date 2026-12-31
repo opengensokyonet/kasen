@@ -88,6 +88,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
 name = "futures-task"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -102,6 +108,7 @@ dependencies = [
  "futures-core",
  "futures-task",
  "pin-project-lite",
+ "slab",
 ]
 
 [[package]]
@@ -222,8 +229,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "nitori_bytes"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b74b7bd898ef179fb17cad7d09cd13f65e5179539b076f7907a8efb5bbd3d8f"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "bytes",
  "nitori_snafu",
@@ -232,8 +238,7 @@ dependencies = [
 [[package]]
 name = "nitori_call"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7138fce61f3f75d56bd9c46481bf0d3d2288d2bf0c08c953300bf3c637659637"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "bytes",
  "futures-core",
@@ -245,8 +250,7 @@ dependencies = [
 [[package]]
 name = "nitori_call_macros"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d0f40728e9e49be3fa4139b9a1b96a212dc1a2c54751f568c74156803f7e853"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -256,14 +260,12 @@ dependencies = [
 [[package]]
 name = "nitori_clock"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "431616b45992da6511fc3a37d4e62ea8a1885c5f954e64f5694e3a142ef3ec41"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 
 [[package]]
 name = "nitori_crypto"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dbc5dfb60893bc89bc7f2c6ad778554bc6ff6473fc05399b866c14cee0c1fc7"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "nitori_snafu",
  "smallvec",
@@ -273,8 +275,7 @@ dependencies = [
 [[package]]
 name = "nitori_crypto_aws_lc"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dee261636fdd244f6fa73fe6fc2ff828a8d2318c82e9894a5f36de2f946f08e7"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "aws-lc-rs",
  "nitori_crypto",
@@ -285,10 +286,10 @@ dependencies = [
 [[package]]
 name = "nitori_io"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "704c04052f8fafd5405c342ecda84ccd7396362151c11f2d7ec27a137164122e"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "bytes",
+ "futures-io",
  "nitori_call",
  "nitori_snafu",
  "pin-project-lite",
@@ -297,8 +298,7 @@ dependencies = [
 [[package]]
 name = "nitori_runtime"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e48d16c2a0679400148b7e0f814f4aa339acf14554b56aea0a2df8d99412d7b"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 dependencies = [
  "nitori_clock",
  "nitori_snafu",
@@ -328,8 +328,7 @@ dependencies = [
 [[package]]
 name = "nitori_sync"
 version = "0.1.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47691a1cf6b15f6964087ad766acf662084c180915d11683597c0648296331a4"
+source = "git+https://github.com/opengensokyonet/nitori?rev=1df361d3def83048ba855d8d5360cca9345ac753#1df361d3def83048ba855d8d5360cca9345ac753"
 
 [[package]]
 name = "num-conv"
@@ -484,6 +483,12 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "slab"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"

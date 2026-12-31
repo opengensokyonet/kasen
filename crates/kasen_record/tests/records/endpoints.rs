@@ -31,7 +31,7 @@ use nitori_crypto::NamedGroup;
 use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
 use nitori_io::prelude::*;
 use nitori_sync::MutexSynchronization;
-use std::{hash::RandomState, pin::Pin, sync::Arc, time::Duration};
+use std::{hash::RandomState, pin::Pin, sync::Arc, time::Duration, vec, vec::Vec};
 use time::UtcDateTime;
 
 pub(super) const H2: &[u8] = b"h2";

@@ -168,12 +168,16 @@ fn exchange() {
     let client = client.certificate_verify(&message(&bytes)).unwrap();
     assert_eq!(client.identity, pki::leaf_key());
 
-    let (main, finished, send) = handshake.server_finished();
-    let client = client.handshake.server_finished(&finished).unwrap();
-    let done = main
+    let server = handshake.server_finished();
+    let client = client.handshake.server_finished(&server.finished).unwrap();
+    let done = server
+        .main
         .client_finished(&client.main.client_finished().finished)
         .unwrap();
-    assert_eq!(send.0.as_bytes(), client.one_rtt.receive.as_bytes());
+    assert_eq!(
+        server.one_rtt_send.0.as_bytes(),
+        client.one_rtt.receive.as_bytes()
+    );
     assert_eq!(
         done.completed.one_rtt_receive.0.as_bytes(),
         client.one_rtt.send.as_bytes()

@@ -11,10 +11,11 @@ mod wire;
 
 use super::State;
 use crate::{ReceiveTicket, RecordError, TlsError, wire::Wire};
+use alloc::vec::Vec;
+use core::pin::Pin;
 use endpoints::*;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_io::prelude::*;
-use std::pin::Pin;
 use wire::{cancel, ready};
 
 fn transport(stream: &mut Stream<impl ReceiveTicket>) -> &mut Wire<wire::Io, AwsLcBackend> {

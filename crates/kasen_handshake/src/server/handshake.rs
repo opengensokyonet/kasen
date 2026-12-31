@@ -12,10 +12,6 @@
 //! [`check_configuration`] is the check it makes before anything else, for a
 //! handshake function written outside the crate.
 
-// The items `#[capability]` generates have no documentation comments; the
-// traits describe their methods.
-#![allow(missing_docs)]
-
 use crate::{
     alert::CallsForAlert,
     clock::Clock,

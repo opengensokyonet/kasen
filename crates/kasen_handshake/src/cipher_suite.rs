@@ -115,6 +115,7 @@ impl<C> fmt::Debug for SupportedSuite<C> {
 #[cfg(test)]
 mod tests {
     use super::{CipherSuite, SupportedSuite};
+    use alloc::format;
     use nitori_crypto::{AeadAlgorithm, HashAlgorithm};
     use nitori_crypto_aws_lc::AwsLcBackend;
 

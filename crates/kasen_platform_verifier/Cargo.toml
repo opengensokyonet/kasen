@@ -17,14 +17,14 @@ targets = [
 ]
 
 [dependencies]
-bytes.workspace = true
+bytes = { workspace = true, features = ["std"] }
 kasen_handshake = { workspace = true, features = ["std"] }
 nitori_crypto.workspace = true
-nitori_runtime.workspace = true
-nitori_sync.workspace = true
+nitori_runtime = { workspace = true, features = ["std"] }
+nitori_sync = { workspace = true, features = ["std"] }
 rustls-pki-types = { workspace = true, features = ["std"] }
-snafu.workspace = true
-time.workspace = true
+snafu = { workspace = true, features = ["std"] }
+time = { workspace = true, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

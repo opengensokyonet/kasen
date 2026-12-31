@@ -40,10 +40,6 @@
 //! [`ProtocolViolationError`] for the connection to close with
 //! PROTOCOL_VIOLATION, or with the connection's own error.
 
-// The extension traits `#[capability]` generates have no documentation
-// comments; the traits describe their methods.
-#![allow(missing_docs)]
-
 use crate::{
     alert::{AlertDescription, CallsForAlert},
     crypto_stream::CryptoLevel,

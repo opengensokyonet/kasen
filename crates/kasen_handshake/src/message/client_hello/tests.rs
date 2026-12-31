@@ -17,6 +17,7 @@ use crate::{
     vector::ReadBoundedVectorError,
     version::ProtocolVersion,
 };
+use alloc::{vec, vec::Vec};
 
 fn read(bytes: &[u8]) -> Result<ClientHello<&[u8]>, ReadClientHelloError> {
     let mut input = bytes;

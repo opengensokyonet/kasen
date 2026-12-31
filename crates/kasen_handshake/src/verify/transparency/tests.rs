@@ -1,5 +1,6 @@
 use super::{Leaf, SCT_LIST};
 use crate::verify::der::{self, MalformedDerError, wrap};
+use alloc::vec::Vec;
 
 /// sha256WithRSAEncryption, with its NULL parameters.
 const SHA256_RSA: &[u8] = &[

@@ -1,4 +1,5 @@
 use super::*;
+use alloc::string::ToString;
 
 type Store = AnchorStore<RefCellSynchronization>;
 const INTEROP_CHAIN: &str = include_str!("../../../testdata/interop-runner/cert.pem");

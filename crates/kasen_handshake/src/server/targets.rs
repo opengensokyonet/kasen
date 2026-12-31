@@ -271,6 +271,7 @@ mod tests {
             VERSIONS, client_hello, concat, extension, ready_now, received_client_hello, vector,
         },
     };
+    use alloc::{vec, vec::Vec};
     use bytes::Bytes;
 
     fn protocol(name: &'static [u8]) -> ProtocolName<Bytes> {

@@ -24,7 +24,7 @@ use kasen_handshake::{
         },
     },
     role::Server,
-    schedule::MainSecret,
+    schedule::{MainSecret, ServerFinishedToSend},
     server::{
         hello::CheckedClientHello,
         selection::{RetryRequest, Selection, SelectionOutcome, ServerEarlySecret},
@@ -316,7 +316,7 @@ fn send_server_flight(
     write_certificate_verify(&mut cv_bytes, &cv);
     wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(&cv_bytes);
 
-    let (main, finished, _) = hs.add(&cv_bytes).server_finished();
+    let ServerFinishedToSend { main, finished, .. } = hs.add(&cv_bytes).server_finished();
     wire.server.output.levels[index(CryptoLevel::Handshake)].extend_from_slice(finished.encoded());
     main
 }

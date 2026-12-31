@@ -77,6 +77,7 @@ impl<S> AcceptedHello<S> {
 
     /// Replaces the layer state while preserving the validated message and
     /// decoded ClientHello.
+    #[must_use = "with_state returns the updated AcceptedHello and consumes self"]
     pub fn with_state<U>(self, state: U) -> AcceptedHello<U> {
         AcceptedHello {
             encoded: self.encoded,
@@ -219,6 +220,7 @@ mod tests {
         server::hello::ReadFirstClientHello,
         test_support::{VERSIONS, client_hello, extension, message, ready_now},
     };
+    use alloc::vec::Vec;
     use bytes::BufMut;
     use core::{
         future::ready,

@@ -407,15 +407,22 @@ const LONGEST_FINISHED: usize = 48;
 /// A type of handshake message that QUIC carries in CRYPTO frames, so that
 /// an endpoint receives it and limits its length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
 pub enum ReceivedMessageType {
+    /// The client's offers and key exchange parameters.
     ClientHello,
+    /// The server's selection or a HelloRetryRequest.
     ServerHello,
+    /// Server responses to extensions outside the ServerHello.
     EncryptedExtensions,
+    /// A request for client authentication.
     CertificateRequest,
+    /// The peer's certificate chain or raw public key.
     Certificate,
+    /// The peer's signature over the handshake transcript.
     CertificateVerify,
+    /// The peer's verification data for the handshake transcript.
     Finished,
+    /// A ticket for resuming the session.
     NewSessionTicket,
 }
 
@@ -490,9 +497,6 @@ pub mod codec {
     //! [`read_handshake_message`] is also the operation struct
     //! [`ReadHandshakeMessage`], with `ReadHandshakeMessageExt` on receiver
     //! accesses and `ReadHandshakeMessageHostExt` on call executors.
-    // `#[call]` generates constructors, fields and extension traits without
-    // documentation comments; the module documentation above describes them.
-    #![allow(missing_docs)]
 
     use super::{HandshakeMessage, HandshakeType, MessageLimits, ReceivedMessageType};
     use crate::alert::AlertDescription;

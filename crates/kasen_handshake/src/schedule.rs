@@ -296,26 +296,20 @@ impl<C: TlsCrypto + Clone> HandshakeSecret<Server, C> {
         CertificateVerifyContent::server(&self.chain.current())
     }
 
-    /// Writes the server's Finished, which comes before the client's, and
-    /// derives the Main Secret: the encoding of the Finished message, in
-    /// the transcript now, and the server's 1-RTT secret to send with.
-    pub fn server_finished(
-        mut self,
-    ) -> (
-        MainSecret<Server, C>,
-        HandshakeMessage,
-        OneRttSendTrafficSecret,
-    ) {
+    /// Encodes the server's Finished and adds it to the transcript.
+    /// The server gets its 1-RTT send secret now. The receive secret stays
+    /// in the Main Secret until the client's Finished has been verified.
+    pub fn server_finished(mut self) -> ServerFinishedToSend<C> {
         let finished = self.chain.write_finished(&self.server);
         let (parts, client, server) = self.main_secret();
-        (
-            MainSecret {
+        ServerFinishedToSend {
+            main: MainSecret {
                 parts,
                 withheld: client,
             },
             finished,
-            OneRttSendTrafficSecret(server),
-        )
+            one_rtt_send: OneRttSendTrafficSecret(server),
+        }
     }
 }
 
@@ -393,6 +387,16 @@ impl<C: TlsCrypto> MainParts<C> {
             role: PhantomData,
         }
     }
+}
+
+/// The server's Finished and the key schedule after adding it to the transcript.
+pub struct ServerFinishedToSend<C: TlsCrypto> {
+    /// The Main Secret used to verify the client's Finished.
+    pub main: MainSecret<Server, C>,
+    /// The encoded Finished message to send at the Handshake level.
+    pub finished: HandshakeMessage,
+    /// The server's 1-RTT traffic secret for sending after Finished.
+    pub one_rtt_send: OneRttSendTrafficSecret,
 }
 
 /// The client's key schedule and traffic secrets after verifying the server's Finished.

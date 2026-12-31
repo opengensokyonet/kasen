@@ -405,6 +405,7 @@ mod tests {
         codec::{ReadCodePointListError, read_code_point_list},
     };
     use crate::cipher_suite::CipherSuite;
+    use alloc::{vec, vec::Vec};
 
     #[test]
     fn lists_must_hold_whole_code_points() {

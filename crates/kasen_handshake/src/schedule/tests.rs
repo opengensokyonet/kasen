@@ -7,7 +7,6 @@
 //! only from checked messages, and the ClientHellos of RFC 8448 are not ones
 //! of QUIC.
 
-#[allow(clippy::std_instead_of_alloc)]
 mod backend;
 mod client;
 #[path = "../../tests/common/rfc8448.rs"]
@@ -22,8 +21,8 @@ use crate::{
     },
     role::Server,
     schedule::{
-        Exporter, ExporterLabel, FinishedError, ResumptionPsk, TrafficSecret, Transcript,
-        VerifiedClientFinished,
+        Exporter, ExporterLabel, FinishedError, ResumptionPsk, ServerFinishedToSend, TrafficSecret,
+        Transcript, VerifiedClientFinished,
     },
 };
 use alloc::{format, vec, vec::Vec};
@@ -174,7 +173,11 @@ fn s3_server() {
         &hex(s3::CERTIFICATE),
     ]);
     assert_eq!(handshake.certificate_verify_content().as_bytes(), content);
-    let (master, finished, one_rtt) = handshake
+    let ServerFinishedToSend {
+        main: master,
+        finished,
+        one_rtt_send: one_rtt,
+    } = handshake
         .add(&hex(s3::CERTIFICATE_VERIFY))
         .server_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s3::SERVER_FINISHED));
@@ -206,7 +209,7 @@ fn s3_server_master() -> crate::schedule::MainSecret<Server, TraceBackend> {
         .add(&hex(s3::CERTIFICATE))
         .add(&hex(s3::CERTIFICATE_VERIFY))
         .server_finished()
-        .0
+        .main
 }
 
 #[test]
@@ -264,7 +267,11 @@ fn s4_server() {
     assert!(handshake.resumed());
     assert_secret(&keys.send, s4::SERVER_HANDSHAKE_TRAFFIC);
     assert_secret(&keys.receive, s4::CLIENT_HANDSHAKE_TRAFFIC);
-    let (master, finished, one_rtt) = handshake
+    let ServerFinishedToSend {
+        main: master,
+        finished,
+        one_rtt_send: one_rtt,
+    } = handshake
         .add(&hex(s4::ENCRYPTED_EXTENSIONS))
         .server_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s4::SERVER_FINISHED));
@@ -328,7 +335,11 @@ fn s5_server() {
         &hex(s5::CERTIFICATE),
     ]);
     assert_eq!(handshake.certificate_verify_content().as_bytes(), content);
-    let (master, finished, one_rtt) = handshake
+    let ServerFinishedToSend {
+        main: master,
+        finished,
+        one_rtt_send: one_rtt,
+    } = handshake
         .add(&hex(s5::CERTIFICATE_VERIFY))
         .server_finished();
     assert_eq!(finished.encoded().as_ref(), hex(s5::SERVER_FINISHED));

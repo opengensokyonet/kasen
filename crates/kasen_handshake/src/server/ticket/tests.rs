@@ -11,8 +11,7 @@ use crate::{
     schedule::ResumptionPsk,
     test_support::ready_now as now,
 };
-use alloc::sync::Arc;
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::Bytes;
 use core::time::Duration;
 use nitori_crypto::{Digest, HashAlgorithm, Secret};

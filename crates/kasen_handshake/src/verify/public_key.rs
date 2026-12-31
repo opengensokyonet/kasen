@@ -202,6 +202,7 @@ mod tests {
         SubjectPublicKey,
     };
     use crate::verify::der::MalformedDerError;
+    use alloc::vec;
     use nitori_crypto::SignatureScheme;
 
     const XENON_KEY: &[u8] = include_bytes!("../../testdata/docsrs/google-xenon2027h1.spki.der");

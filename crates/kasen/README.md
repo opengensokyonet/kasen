@@ -10,7 +10,7 @@ TLS 1.3 handshake, record streams, and OS-native certificate verification for [O
 
 | Feature | Default | Re-exported module | Underlying crate | Notes |
 | --- | --- | --- | --- | --- |
-| `std` | yes | — | — | Enables `kasen_handshake/std` (`SystemClock` and `std` support in `nitori_*`). |
+| `std` | yes | — | — | Enables `kasen_handshake/std` (`SystemClock` and `std` support in handshake dependencies). |
 | `handshake` | yes | `kasen::handshake` | [`kasen_handshake`](https://docs.rs/kasen_handshake) | TLS 1.3 messages, extensions, key schedule, and QUIC/record handshakes (`no_std + alloc`). |
 | `record` | yes | `kasen::record` | [`kasen_record`](https://docs.rs/kasen_record) | TLS 1.3 record framing, encryption, PSK resumption, opt-in 0-RTT, opt-in mTLS, key updates, and half-close (`no_std + alloc`). Implies `handshake`. |
 | `platform-verifier` | no | `kasen::platform_verifier` | [`kasen_platform_verifier`](https://docs.rs/kasen_platform_verifier) | OS-native server certificate verification on Linux, Windows, and macOS only. Implies `std` and `handshake`. |
@@ -92,7 +92,7 @@ use nitori_sync::MutexSynchronization;
 async fn connect_echo<I, B>(io: I, blocking_pool: B) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     <I::Family as Read>::Error: std::error::Error + 'static,
     <I::Family as Write<()>>::Error: std::error::Error + 'static,
     <I::Family as Flush>::Error: std::error::Error + 'static,

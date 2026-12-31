@@ -507,6 +507,7 @@ mod tests {
         client::ServerTarget,
         extension::key_share::DuplicateGroupSnafu,
     };
+    use alloc::{vec, vec::Vec};
     use nitori_crypto::{KeyExchange, NamedGroup, SignatureScheme, SignatureVerify};
     use nitori_crypto_aws_lc::AwsLcBackend;
     use nitori_sync::RefCellSynchronization;

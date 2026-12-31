@@ -11,6 +11,7 @@ use crate::{
     },
     test_support::{VERSIONS, client_hello_body, extension, message, received_client_hello},
 };
+use alloc::vec;
 use nitori_crypto::NamedGroup;
 use nitori_crypto_aws_lc::AwsLcBackend;
 

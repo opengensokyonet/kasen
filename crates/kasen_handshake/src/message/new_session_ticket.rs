@@ -457,6 +457,7 @@ mod tests {
         extension::early_data::MaxEarlyDataSize,
         test_support::{concat, extension, message, vector},
     };
+    use alloc::vec::Vec;
 
     fn ticket(lifetime: u32, ticket: &[u8], extensions: &[u8]) -> Vec<u8> {
         message(

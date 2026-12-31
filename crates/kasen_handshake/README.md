@@ -21,7 +21,7 @@ The two transports require distinct `resumption::ResumptionScope` values so tick
 
 ## Installation
 
-Default features (`std`, enabling `clock::SystemClock` and `std` support in `nitori_call`, `nitori_io`, `nitori_sync`, and `time`):
+Default features (`std`, enabling `clock::SystemClock` and `std` support in `bytes`, `nitori_call`, `nitori_io`, `nitori_sync`, `rustls-pki-types`, `rustls-webpki`, `snafu`, and `time`):
 
 ```toml
 [dependencies]
@@ -74,6 +74,8 @@ Handshake-time client certificate authentication is available over record transp
 
 ### Type-state key schedule
 
+This example uses the source tree API. The published `kasen_handshake 0.1.0-alpha.1` returns a tuple from the server's `server_finished()`. In this checkout, use the `main`, `finished`, and `one_rtt_send` fields of `schedule::ServerFinishedToSend`.
+
 **Conceptual example** — `schedule` enforces TLS 1.3 key derivation order at compile time: each transition consumes the prior secret and carries the running transcript hash. In a real handshake, every sent or received message must be added verbatim (`server_hello_bytes` is the exact encoded `ServerHello`, and subsequent handshake messages are fed via `add` before `server_finished` / `client_finished`):
 
 ```rust
@@ -96,8 +98,9 @@ fn drive_server_keys<C: TlsCrypto + Clone>(
         .handshake
         .add(encrypted_extensions_bytes);
     // In a full (non-PSK) handshake, Certificate and CertificateVerify are also added before server_finished().
-    let (master, _, _) = handshake.server_finished();
-    let _ = master.client_finished(client_finished);
+    let server = handshake.server_finished();
+    // Send server.finished at the Handshake level before using server.one_rtt_send.
+    let _ = server.main.client_finished(client_finished);
 }
 
 fn drive_client_keys<C: TlsCrypto + Clone>(

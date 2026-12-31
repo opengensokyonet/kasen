@@ -22,8 +22,8 @@
 //!   handshake-time client authentication, key updates, and half-close over
 //!   `nitori_io`.
 //! - `std` *(enabled by default)*: enables `kasen_handshake/std`, adding
-//!   `SystemClock` and the `std` features of `nitori_call`, `nitori_io`, and
-//!   `nitori_sync`. Disable default features for `no_std + alloc` builds.
+//!   `SystemClock` and standard library support in handshake dependencies.
+//!   Disable default features for `no_std + alloc` builds.
 //! - `platform-verifier` *(opt-in; implies `std`, `handshake`)*: re-exports
 //!   `kasen_platform_verifier` as `kasen::platform_verifier`, verifying TLS
 //!   server certificates against system trust stores on Linux, Windows, and
@@ -87,7 +87,7 @@
 //! ) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 //! where
 //!     I: Receiver + Unpin,
-//!     I::Family: Read + Write<()> + Flush,
+//!     I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 //!     <I::Family as Read>::Error: std::error::Error + 'static,
 //!     <I::Family as Write<()>>::Error: std::error::Error + 'static,
 //!     <I::Family as Flush>::Error: std::error::Error + 'static,

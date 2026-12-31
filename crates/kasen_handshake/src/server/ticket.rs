@@ -510,6 +510,7 @@ impl<T, R, K, Y: Synchronization, S> ZeroRttOnceTicketTable<T, R, K, Y, S> {
 
     /// Sets what the table does when sealing finds it full after sweeping
     /// expired entries.
+    #[must_use = "use the returned table to apply the full-table policy"]
     pub fn with_full_policy(mut self, policy: TableFullPolicy) -> Self {
         self.settings.full_policy = policy;
         self
@@ -518,6 +519,7 @@ impl<T, R, K, Y: Synchronization, S> ZeroRttOnceTicketTable<T, R, K, Y, S> {
     /// Sets the maximum time after full authentication during which resumed
     /// connections may continue to issue tickets and resume, or `None` for
     /// no limit.
+    #[must_use = "use the returned value to apply the resumption lifetime limit"]
     pub fn with_max_resumption_lifetime(
         mut self,
         max_resumption_lifetime: Option<Duration>,

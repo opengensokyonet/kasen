@@ -407,6 +407,7 @@ mod tests {
         alert::AlertDescription,
         test_support::{concat, extension, message, vector},
     };
+    use alloc::{vec, vec::Vec};
 
     fn read(extensions: &[u8]) -> Result<(), ReadCertificateRequestError> {
         let bytes = message(13, &concat(&[&[0], &vector(2, extensions)]));

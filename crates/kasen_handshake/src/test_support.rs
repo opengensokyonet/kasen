@@ -1,5 +1,7 @@
 //! Building encodings by hand for tests of the readers.
 
+use alloc::{vec, vec::Vec};
+
 /// A handshake message of type `message_type` with `body`.
 pub(crate) fn message(message_type: u8, body: &[u8]) -> Vec<u8> {
     let mut bytes = vec![message_type];

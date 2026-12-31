@@ -517,6 +517,7 @@ mod tests {
         alert::AlertDescription,
         test_support::{concat, extension, message, vector},
     };
+    use alloc::vec::Vec;
 
     fn entry(data: &[u8], extensions: &[u8]) -> Vec<u8> {
         concat(&[&vector(3, data), &vector(2, extensions)])

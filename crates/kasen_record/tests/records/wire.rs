@@ -5,6 +5,7 @@ use bytes::{Buf, BufMut};
 use nitori_call::{BorrowedReceiver, family_receiver};
 use nitori_io::{Flush, Read, ReadSegment, Write, WriteSegment};
 use std::{
+    boxed::Box,
     cell::RefCell,
     num::NonZeroUsize,
     pin::{Pin, pin},
@@ -15,6 +16,7 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
+    vec::Vec,
 };
 
 #[derive(Default)]

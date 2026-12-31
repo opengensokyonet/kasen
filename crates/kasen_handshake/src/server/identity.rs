@@ -233,6 +233,7 @@ mod tests {
         CertificateSelection, CertifiedKey, EmptyChainError, NoCommonSchemeError, PemChainError,
     };
     use crate::{server::targets::SelectedTarget, test_support::ready_now};
+    use alloc::{vec, vec::Vec};
     use bytes::Bytes;
     use core::future::{Ready, ready};
     use nitori_crypto::{Signature, SignatureScheme, SigningKey};

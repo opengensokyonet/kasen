@@ -3,6 +3,7 @@ use super::{
     codec::{ReadHandshakeMessageError, ReadHandshakeMessageHostExt as _},
 };
 use crate::{alert::AlertDescription, test_support::message};
+use alloc::vec::Vec;
 use bytes::BufMut;
 use core::future::Future as _;
 use core::{

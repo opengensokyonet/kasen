@@ -1,4 +1,4 @@
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 //! TLS 1.3 record framing, encryption, and authenticated byte streams over
@@ -41,7 +41,7 @@
 //! or HTTPS/2, negotiate `http/1.1` with `kyouko` or `h2` with `kosuzu`
 //! rather than writing raw HTTP bytes onto an `h2` stream.
 //!
-//! ```rust,ignore
+//! ```no_run
 //! use std::{hash::RandomState, pin::Pin, sync::Arc, time::Duration};
 //!
 //! use bytes::Bytes;
@@ -74,7 +74,7 @@
 //! ) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 //! where
 //!     I: Receiver + Unpin,
-//!     I::Family: Read + Write<()> + Flush,
+//!     I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 //!     <I::Family as Read>::Error: std::error::Error + 'static,
 //!     <I::Family as Write<()>>::Error: std::error::Error + 'static,
 //!     <I::Family as Flush>::Error: std::error::Error + 'static,
@@ -132,10 +132,17 @@
 //! [`ClientHandshakeConfiguration`](kasen_handshake::client::handshake::ClientHandshakeConfiguration)
 //! or [`ServerHandshakeConfiguration`](kasen_handshake::server::handshake::ServerHandshakeConfiguration)
 //! with `protocol_configuration: ()`. The cryptographic backend also
-//! implements [`nitori_crypto::Aead`]. The transport is a
-//! [`nitori_call::Receiver`] whose family implements [`nitori_io::Read`],
-//! [`nitori_io::Write`] with unit options, and [`nitori_io::Flush`].
-//! Plaintext never crosses that transport after the handshake.
+//! implements [`nitori_crypto::Aead`].
+//!
+//! # Transport requirements
+//!
+//! All entry points take a [`nitori_call::Receiver`] whose family implements
+//! `Read<Metadata = ()> + Write<(), Report = ()> + Flush`. A handshake or
+//! application write can be accepted before the encrypted record is sent.
+//! One record can span many transport reads or writes, and alerts, tickets,
+//! and key updates can consume whole records without delivering plaintext.
+//! Transport metadata and reports therefore have no one-to-one mapping to
+//! plaintext segments. Handle any such values below the TLS layer.
 //!
 //! # Early data
 //!
@@ -192,6 +199,8 @@
 extern crate alloc;
 #[cfg(test)]
 extern crate self as kasen_record;
+#[cfg(test)]
+extern crate std;
 
 mod error;
 mod handshake;

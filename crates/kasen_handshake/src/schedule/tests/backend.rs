@@ -7,13 +7,13 @@
 //! aws-lc-rs does not verify, so the check compares the content the chain
 //! asks to verify with the content the test computes on its own.
 
+use alloc::{rc::Rc, vec::Vec};
 use nitori_crypto::{
     BadSignatureError, Digest, ExpandLength, Hash, HashAlgorithm, Hkdf, Hmac, Issuer, KeyExchange,
     KeyGenerationFailedError, KeyShare, NamedGroup, Random, RandomError, Secret, ServerShareError,
     SignatureScheme, SignatureVerify, Supported, TagMismatchError,
 };
 use nitori_crypto_aws_lc::{AwsLcBackend, FixedX25519};
-use std::rc::Rc;
 
 /// The signature a [`TraceBackend`] accepts: of `content` under
 /// `public_key`, with rsa_pss_rsae_sha256.

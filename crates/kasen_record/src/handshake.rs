@@ -96,7 +96,7 @@ struct Options {
 impl ClientRecordOptions {
     /// Send this ID in both ClientHellos and require the server to echo it.
     /// For middlebox compatibility supply a fresh unpredictable 32-byte ID.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_session_id(mut self, id: LegacySessionId) -> Self {
         self.session_id = id;
         self
@@ -108,7 +108,7 @@ impl ClientRecordOptions {
     }
 
     /// Send a dummy ChangeCipherSpec before the second flight.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_send_ccs(mut self, enabled: bool) -> Self {
         self.common.send_ccs = enabled;
         self
@@ -119,7 +119,7 @@ impl ClientRecordOptions {
     /// client calls [`CertificateVerifier::allow_resumption`]. This lets a
     /// verifier recheck trust changes within a scope. The default accepts
     /// the ticket, so custom verifiers must opt into these checks.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_scope(mut self, scope: ResumptionScope) -> Self {
         self.common.scope = scope;
         self
@@ -133,7 +133,7 @@ impl ServerRecordOptions {
     }
 
     /// Send a dummy ChangeCipherSpec even for an empty client session ID.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_send_ccs(mut self, enabled: bool) -> Self {
         self.common.send_ccs = enabled;
         self
@@ -141,7 +141,7 @@ impl ServerRecordOptions {
 
     /// Partition tickets within the TLS record domain. Use distinct
     /// scopes for different trust policies.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_scope(mut self, scope: ResumptionScope) -> Self {
         self.common.scope = scope;
         self
@@ -213,7 +213,7 @@ type View<'a, 'v, H> = Pin<&'a mut BorrowedReceiver<'v, H>>;
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     fn start(io: I, backend: B, options: Options, flight: Flight) -> Access<Self> {
         let scope = ResumptionScope::new(Bytes::from(
@@ -327,7 +327,7 @@ where
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> Read for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = StreamError<I>;
     type Metadata = ();
@@ -377,7 +377,7 @@ where
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> Write<()> for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = StreamError<I>;
     type Report = ();
@@ -413,7 +413,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> CryptoInput for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type LevelError = StreamError<I>;
     fn move_input_to<'v>(view: View<'_, 'v, Self>, _: CryptoLevel) -> Result<(), Self::LevelError>
@@ -425,7 +425,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> CryptoOutput for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     fn move_output_to<'v>(_: View<'_, 'v, Self>, _: CryptoLevel)
     where
@@ -462,7 +462,7 @@ fn empty() -> OpaqueData<Bytes> {
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> ClientTransport for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = Failure<I>;
     fn local<'v>(_: View<'_, 'v, Self>) -> OpaqueData<Bytes>
@@ -486,7 +486,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T> ServerTransport<T> for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = Failure<I>;
     fn resumption_scope<'v>(view: View<'_, 'v, Self>) -> ResumptionScope
@@ -547,7 +547,7 @@ macro_rules! exclusive {
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, E> ClientConnection<B, E> for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     exclusive!();
     fn record_early_data_enabled<'v>(view: View<'_, 'v, Self>) -> bool
@@ -636,7 +636,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T, E> ServerConnection<B, T, E> for Handshake<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     exclusive!();
     fn record_early_data_limit<'v>(view: View<'_, 'v, Self>) -> Option<MaxEarlyDataSize>

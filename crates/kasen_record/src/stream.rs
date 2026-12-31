@@ -111,6 +111,42 @@ enum State<I, B: TlsCrypto + Aead, T> {
 /// record and at most one partially collected post-handshake message.
 /// A canceled operation leaves accepted writes and partial input in place.
 ///
+/// The [transport requirements](crate#transport-requirements) apply to both
+/// directions. TLS cannot preserve per-segment attributes across record
+/// boundaries. A transport with read metadata is rejected:
+///
+/// ```compile_fail,E0271
+/// use kasen_record::TlsStream;
+/// use nitori_call::Receiver;
+/// use nitori_crypto_aws_lc::AwsLcBackend;
+/// use nitori_io::{Flush, Read, Write};
+///
+/// fn check<I: Receiver + Unpin>()
+/// where
+///     I::Family: Read<Metadata = u8> + Write<(), Report = ()> + Flush,
+/// {
+///     fn readable<R: Read>() {}
+///     readable::<TlsStream<I, AwsLcBackend>>();
+/// }
+/// ```
+///
+/// A transport with write reports is also rejected:
+///
+/// ```compile_fail,E0271
+/// use kasen_record::TlsStream;
+/// use nitori_call::Receiver;
+/// use nitori_crypto_aws_lc::AwsLcBackend;
+/// use nitori_io::{Flush, Read, Write};
+///
+/// fn check<I: Receiver + Unpin>()
+/// where
+///     I::Family: Read<Metadata = ()> + Write<(), Report = u8> + Flush,
+/// {
+///     fn writable<W: Write<()>>() {}
+///     writable::<TlsStream<I, AwsLcBackend>>();
+/// }
+/// ```
+///
 /// The underlying receiver owns its wait registrations. This stream holds
 /// no waker or internal lock. A borrowed transport can be passed as a pinned
 /// reference if the transport itself is not Unpin.
@@ -129,7 +165,7 @@ nitori_call::family_receiver!(impl [I,B:TlsCrypto+Aead,T] for TlsStream<I,B,T>);
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T: ReceiveTicket> TlsStream<I, B, T>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     pub(crate) fn new(
         wire: Wire<I, B>,
@@ -407,7 +443,7 @@ where
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T: ReceiveTicket> Read for TlsStream<I, B, T>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = StreamError<I>;
     type Metadata = ();
@@ -491,7 +527,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T: ReceiveTicket> Write<()> for TlsStream<I, B, T>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = StreamError<I>;
     type Report = ();
@@ -532,7 +568,7 @@ where
 }
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead, T: ReceiveTicket> Flush for TlsStream<I, B, T>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     type Error = StreamError<I>;
     fn poll_flush<'v>(

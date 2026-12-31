@@ -10,6 +10,7 @@ use crate::{
     test_support::{concat, extension, message, vector},
     version::ProtocolVersion,
 };
+use alloc::{vec, vec::Vec};
 
 fn server_hello(random: &[u8; 32], compression: u8, extensions: &[u8]) -> Vec<u8> {
     message(

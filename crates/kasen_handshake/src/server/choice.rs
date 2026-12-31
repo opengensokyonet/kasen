@@ -266,6 +266,7 @@ mod tests {
         server::targets::SelectedTarget,
         test_support::{client_hello, concat, extension, vector},
     };
+    use alloc::vec;
     use nitori_crypto::NamedGroup;
     use nitori_crypto_aws_lc::AwsLcBackend;
 

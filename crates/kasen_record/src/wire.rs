@@ -37,7 +37,7 @@ pub fn deliver<O: BufMut + ?Sized>(bytes: &mut Bytes, out: &mut O) -> Option<Rea
 
 impl<I: Receiver + Unpin, B: TlsCrypto + Aead> Wire<I, B>
 where
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
 {
     pub fn new(io: I, backend: B) -> Self {
         Self {

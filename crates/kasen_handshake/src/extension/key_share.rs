@@ -303,6 +303,7 @@ mod tests {
         ClientShares, DuplicateGroupError, InvalidClientSharesError, KeyShareEntry,
         codec::{ReadClientSharesError, read_client_shares},
     };
+    use alloc::{vec, vec::Vec};
     use nitori_crypto::NamedGroup;
 
     #[test]

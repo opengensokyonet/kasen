@@ -1,9 +1,9 @@
 //! The current time, as a capability.
 //!
 //! Ticket lifetimes and certificate validity depend on the calendar time,
-//! which comes from a [`Clock`] given when an endpoint is built:
-//! [`SystemClock`], with the `std` feature, reads the system's clock, and [`ManualClock`] holds a
-//! time that is set by hand, so that tests and recorded traces can fix it.
+//! which comes from a [`Clock`] supplied when an endpoint is built.
+//! With the `std` feature, `SystemClock` reads the system's clock.
+//! [`ManualClock`] lets tests and recorded traces set the time by hand.
 //!
 //! The time is a [`UtcDateTime`]: certificates name calendar dates, and
 //! tickets outlive the process that issued them. It is not the monotonic

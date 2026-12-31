@@ -440,7 +440,7 @@ impl<C, B, K, D, R> PlatformVerifier<C, B, K, D, R> {
     /// With [`RevocationUnknownPolicy::Reject`] and network fetching disabled,
     /// a cold revocation cache can cause verification to fail. Linux delegates
     /// this decision to the supplied [`Revocation`] implementation.
-    #[must_use]
+    #[must_use = "use the returned verifier to apply the policy"]
     pub fn with_revocation_unknown_policy(mut self, policy: RevocationUnknownPolicy) -> Self {
         self.policy.revocation_unknown = policy;
         self
@@ -448,7 +448,7 @@ impl<C, B, K, D, R> PlatformVerifier<C, B, K, D, R> {
 
     /// Allows OS network retrieval (the default) or restricts it to cached
     /// data. Linux verification never fetches certificates.
-    #[must_use]
+    #[must_use = "use the returned verifier to apply the policy"]
     pub fn with_network_fetch_allowed(mut self, allowed: bool) -> Self {
         self.policy.allowed = allowed;
         self
@@ -456,7 +456,7 @@ impl<C, B, K, D, R> PlatformVerifier<C, B, K, D, R> {
 
     /// Sets the Windows URL retrieval timeout in milliseconds (default 15 s).
     /// macOS manages its own retrieval timeouts. Linux does no retrieval.
-    #[must_use]
+    #[must_use = "use the returned verifier to apply the policy"]
     pub fn with_url_retrieval_timeout_ms(mut self, timeout: NonZeroU32) -> Self {
         self.policy.timeout_ms = timeout;
         self

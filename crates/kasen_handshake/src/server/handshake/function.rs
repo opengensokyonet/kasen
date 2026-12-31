@@ -34,7 +34,7 @@ use crate::{
     },
     profile::{QuicProfile, TransportProfile},
     role::Server,
-    schedule::{ResumptionSecret, VerifiedClientFinished},
+    schedule::{ResumptionSecret, ServerFinishedToSend, VerifiedClientFinished},
     server::{
         choice::ParameterChoice,
         handshake::{
@@ -465,7 +465,11 @@ where
     drop((identity, hello));
 
     // The server's Finished.
-    let (main, finished, one_rtt_send) = handshake.server_finished();
+    let ServerFinishedToSend {
+        main,
+        finished,
+        one_rtt_send,
+    } = handshake.server_finished();
     main.log_client_traffic_secret(&key_log, &random);
     key_log.log(
         KeyLogLabel::ServerTrafficSecret0,

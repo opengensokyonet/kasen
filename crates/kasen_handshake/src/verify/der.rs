@@ -255,6 +255,7 @@ mod tests {
         BOOLEAN, Element, GENERALIZED_TIME, INTEGER, MalformedDerError, Reader, SEQUENCE, UTC_TIME,
         read_time, wrap,
     };
+    use alloc::vec;
     use time::UtcDateTime;
 
     fn time(tag: u8, text: &str) -> Result<UtcDateTime, MalformedDerError> {

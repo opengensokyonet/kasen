@@ -192,6 +192,7 @@ impl<K, Y: Synchronization, S> TakeOnceTicketMap<K, Y, S> {
 
     /// Sets the maximum time after full authentication during which stored
     /// tickets remain usable, or `None` for no limit.
+    #[must_use = "use the returned value to apply the resumption lifetime limit"]
     pub fn with_max_resumption_lifetime(
         mut self,
         max_resumption_lifetime: Option<Duration>,
@@ -266,6 +267,7 @@ mod tests {
         message::new_session_ticket::TicketLifetime, resumption::ResumptionScope,
         schedule::ResumptionPsk, verify::SubjectPublicKey,
     };
+    use alloc::vec;
     use bytes::Bytes;
     use core::time::Duration;
     use nitori_crypto::Secret;

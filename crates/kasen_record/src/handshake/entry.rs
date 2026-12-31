@@ -21,13 +21,13 @@ pub struct ClientAuthOptions {
 impl ClientRecordOptions {
     /// Enable early output with [`connect_with_early_data`]. The handshake
     /// settings must also permit it. [`connect`] always uses 1-RTT.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_early_data(mut self, enabled: bool) -> Self {
         self.common.enabled = enabled;
         self
     }
     /// Present this identity when requested. This disables ticket use.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_client_identity(self, identity: ClientIdentity) -> ClientIdentityOptions {
         ClientIdentityOptions {
             options: self,
@@ -41,7 +41,7 @@ impl ServerRecordOptions {
     /// admission and restores the default 16 KiB rejection window for
     /// outstanding tickets. The server buffers accepted data until Finished.
     /// Choose a limit appropriate to the per-connection memory budget.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_max_early_data_size(mut self, limit: MaxEarlyDataSize) -> Self {
         self.common.limit = (limit.get() != 0).then_some(limit);
         self.common.enabled = self.common.limit.is_some();
@@ -49,13 +49,13 @@ impl ServerRecordOptions {
     }
     /// Enable or reject current 0-RTT offers without changing the advertised
     /// allowance. Call after [`Self::with_max_early_data_size`].
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_early_data(mut self, enabled: bool) -> Self {
         self.common.enabled = enabled;
         self
     }
     /// Request a fresh certificate. Disables PSK resumption and issuance.
-    #[must_use]
+    #[must_use = "use the returned options to apply this setting"]
     pub fn with_client_auth(self, auth: ServerClientAuth) -> ClientAuthOptions {
         ClientAuthOptions {
             options: self,
@@ -77,6 +77,8 @@ fn stream_only<E>(error: HandshakeIoError<E>) -> E {
 /// Tickets refused by [`CertificateVerifier::allow_resumption`] are
 /// discarded. If none remain, the client authenticates by certificate.
 /// Cancellation releases the transport and any consumed ticket.
+///
+/// See the [transport requirements](crate#transport-requirements).
 #[allow(clippy::type_complexity)]
 pub async fn connect<I, B, F, K, V, Z, G>(
     io: I,
@@ -88,7 +90,7 @@ pub async fn connect<I, B, F, K, V, Z, G>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     F: Offering<B>,
     K: ClientTicketStore,
@@ -109,6 +111,8 @@ where
 /// Check [`TlsStream::early_data_accepted`] before deciding whether to retry.
 /// A request exceeding the ticket allowance fails without a partial send.
 /// Cancellation or failure can leave a request in flight.
+///
+/// See the [transport requirements](crate#transport-requirements).
 #[allow(clippy::type_complexity)]
 pub async fn connect_with_early_data<I, B, F, K, V, Z, G>(
     io: I,
@@ -121,7 +125,7 @@ pub async fn connect_with_early_data<I, B, F, K, V, Z, G>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     F: Offering<B>,
     K: ClientTicketStore,
@@ -135,6 +139,8 @@ where
 
 /// Perform a full handshake with a client identity. Neither offers
 /// resumption nor saves tickets, as they lack an identity binding.
+///
+/// See the [transport requirements](crate#transport-requirements).
 #[allow(clippy::type_complexity)]
 pub async fn connect_with_client_identity<I, B, F, K, V, Z, G>(
     io: I,
@@ -146,7 +152,7 @@ pub async fn connect_with_client_identity<I, B, F, K, V, Z, G>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     F: Offering<B>,
     K: ClientTicketStore,
@@ -182,7 +188,7 @@ async fn connect_inner<I, B, F, K, V, Z, G>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     F: Offering<B>,
     K: ClientTicketStore,
@@ -230,6 +236,8 @@ where
 /// Accepts a TLS client, including a possible retry and PSK resumption.
 /// The server's ticket policy controls issuance after the client's Finished.
 /// Cancellation releases the transport.
+///
+/// See the [transport requirements](crate#transport-requirements).
 #[allow(clippy::type_complexity)]
 pub async fn accept<I, B, N, K, L, S, P, Z, G, O>(
     io: I,
@@ -244,7 +252,7 @@ pub async fn accept<I, B, N, K, L, S, P, Z, G, O>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     N: ParameterChoice<B, S::Target>,
     K: TicketPolicy<S::Target>,
@@ -266,6 +274,8 @@ where
 /// Request a client certificate and verify any presented identity. The
 /// verified chain is available through [`TlsStream::peer_certificates`].
 /// A PSK cannot satisfy the request, so no tickets are used or issued.
+///
+/// See the [transport requirements](crate#transport-requirements).
 #[allow(clippy::type_complexity)]
 pub async fn accept_with_client_auth<I, B, N, K, L, S, P, Z, G, O>(
     io: I,
@@ -280,7 +290,7 @@ pub async fn accept_with_client_auth<I, B, N, K, L, S, P, Z, G, O>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     N: ParameterChoice<B, S::Target>,
     K: TicketPolicy<S::Target>,
@@ -311,7 +321,7 @@ async fn accept_inner<I, B, N, K, L, S, P, Z, G, O>(
 >
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     B: TlsCrypto + Aead + Clone,
     N: ParameterChoice<B, S::Target>,
     K: TicketPolicy<S::Target>,

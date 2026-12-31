@@ -9,10 +9,6 @@
 //! `#[capability]` generates `{Trait}Ext` and `{Trait}ViewExt` for each of
 //! the two traits, with the methods the trait documents.
 
-// The generated extension traits have no documentation comments; the traits
-// describe their methods.
-#![allow(missing_docs)]
-
 use core::pin::Pin;
 use nitori_call::capability;
 use nitori_io::{Read, Write};

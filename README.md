@@ -58,6 +58,10 @@ The snippets below are **integration excerpts**: each function compiles against 
 
 For HTTPS over `TlsStream`, negotiate `http/1.1` and hand the stream to [`kyouko`](https://github.com/opengensokyonet/kyouko), or negotiate `h2` and hand the stream to [`kosuzu`](https://github.com/opengensokyonet/kosuzu); see the [Open Gensokyo Network documentation](https://opengensokyo.net/docs/) for protocol integration guides.
 
+The transport must implement `Read<Metadata = ()> + Write<(), Report = ()> + Flush` on its receiver family. TLS splits and combines byte segments and interleaves control records, so transport metadata and reports cannot be matched to individual plaintext reads and writes.
+
+When building against a checkout, use the same Git source and revision for direct `nitori_*` dependencies as in the [workspace manifest](Cargo.toml). Cargo treats traits from different sources as distinct types.
+
 Direct Cargo dependencies for the client and server excerpts below:
 
 ```toml
@@ -108,7 +112,7 @@ use nitori_sync::MutexSynchronization;
 async fn connect_echo<I, B>(io: I, blocking_pool: B) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     <I::Family as Read>::Error: std::error::Error + 'static,
     <I::Family as Write<()>>::Error: std::error::Error + 'static,
     <I::Family as Flush>::Error: std::error::Error + 'static,
@@ -205,7 +209,7 @@ async fn accept_echo<I>(
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     I: Receiver + Unpin,
-    I::Family: Read + Write<()> + Flush,
+    I::Family: Read<Metadata = ()> + Write<(), Report = ()> + Flush,
     <I::Family as Read>::Error: std::error::Error + 'static,
     <I::Family as Write<()>>::Error: std::error::Error + 'static,
     <I::Family as Flush>::Error: std::error::Error + 'static,
@@ -274,6 +278,8 @@ where
 
 ### Key schedule state transitions (`kasen::handshake::schedule`)
 
+This example uses the source tree API. The published `kasen_handshake 0.1.0-alpha.1` returns a tuple from the server's `server_finished()`. In this checkout, use the `main`, `finished`, and `one_rtt_send` fields of `schedule::ServerFinishedToSend`.
+
 **Conceptual example** — this illustrates only the compile-time transition order enforced by `kasen::handshake::schedule`, not a complete handshake. Each step consumes the previous secret and carries the running transcript hash: in a real handshake, the caller feeds every sent or received handshake message verbatim into the transcript (`server_hello_bytes` is the exact encoded `ServerHello` message, and intermediate messages such as `EncryptedExtensions`, `Certificate`, and `CertificateVerify` are added via `add` before calling `server_finished` / `client_finished`; see [`crates/kasen_handshake/src/schedule.rs`](crates/kasen_handshake/src/schedule.rs)):
 
 ```rust
@@ -296,8 +302,9 @@ fn drive_server_keys<C: TlsCrypto + Clone>(
         .handshake
         .add(encrypted_extensions_bytes);
     // In a full (non-PSK) handshake, Certificate and CertificateVerify are also added before server_finished().
-    let (master, _, _) = handshake.server_finished();
-    let _ = master.client_finished(client_finished);
+    let server = handshake.server_finished();
+    // Send server.finished at the Handshake level before using server.one_rtt_send.
+    let _ = server.main.client_finished(client_finished);
 }
 
 fn drive_client_keys<C: TlsCrypto + Clone>(

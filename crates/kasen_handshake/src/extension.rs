@@ -139,23 +139,38 @@ impl ExtensionType {
 ///
 /// In Certificate the extensions are those of each certificate entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
 pub enum RestrictedExtension {
+    /// The server name indication (`server_name`).
     ServerName,
+    /// The named groups supported for key exchange.
     SupportedGroups,
+    /// Signature schemes supported for handshake signatures.
     SignatureAlgorithms,
+    /// Application protocol negotiation (ALPN).
     ApplicationLayerProtocolNegotiation,
+    /// A request for signed certificate timestamps or the timestamps themselves.
     SignedCertificateTimestamp,
+    /// Certificate formats for authenticating the client.
     ClientCertificateType,
+    /// Certificate formats for authenticating the server.
     ServerCertificateType,
+    /// Offered pre-shared keys or the server's selection.
     PreSharedKey,
+    /// A 0-RTT offer, acceptance, or ticket allowance.
     EarlyData,
+    /// Offered or selected protocol versions.
     SupportedVersions,
+    /// A server cookie echoed in a second ClientHello.
     Cookie,
+    /// Key exchange modes supported with a pre-shared key.
     PskKeyExchangeModes,
+    /// Signature schemes supported for signatures on certificates.
     SignatureAlgorithmsCert,
+    /// Key exchange shares or a group requested in HelloRetryRequest.
     KeyShare,
+    /// The sender's QUIC transport parameters.
     QuicTransportParameters,
+    /// Encrypted ClientHello (ECH) negotiation.
     EncryptedClientHello,
 }
 
@@ -367,9 +382,12 @@ macro_rules! extension_subset {
     ) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[allow(missing_docs)]
         pub enum $name {
-            $($variant,)*
+            $(
+                #[doc = concat!("See [`RestrictedExtension::", stringify!($variant),
+                    "`](crate::extension::RestrictedExtension::", stringify!($variant), ").")]
+                $variant,
+            )*
         }
 
         impl $name {
@@ -590,6 +608,7 @@ mod tests {
         ReadExtensionBlockError, Seen, alpn::codec::read_protocol_name_list, check_block,
     };
     use crate::message::client_hello::ClientHelloExtension;
+    use alloc::vec::Vec;
 
     /// A list read alone may fill its length field, and with that field it is
     /// too long for an extension.

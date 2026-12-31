@@ -61,9 +61,23 @@ fn retry_and_middlebox_compatibility_over_single_byte_io() {
         assert_eq!(&records[2][1..3], &[3, 3]);
     }
 
-    // A read also consumes the post-handshake tickets, one byte at a time.
-    send(&mut server, b"ok");
-    receive(&mut client, b"ok");
+    // One plaintext segment spans many single-byte transport operations.
+    // The read also consumes the post-handshake tickets.
+    let mut input = b"ok".as_slice();
+    let written = ready(Pin::new(&mut server).write(&mut input, &()))
+        .unwrap()
+        .unwrap();
+    let () = written.report;
+    assert_eq!(written.count.get(), 2);
+    assert!(input.is_empty());
+    ready(Pin::new(&mut server).flush()).unwrap();
+    let mut output = Vec::new();
+    let read = ready(Pin::new(&mut client).read(&mut output))
+        .unwrap()
+        .unwrap();
+    let () = read.metadata;
+    assert_eq!(read.count.get(), 2);
+    assert_eq!(output, b"ok");
     for trace in [&sent, &received] {
         assert_eq!(trace.reads(), trace.len());
     }

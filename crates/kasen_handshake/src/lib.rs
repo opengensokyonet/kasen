@@ -24,8 +24,8 @@
 //! a target without the standard library that has 64-bit atomics.
 //!
 //! - `std` *(enabled by default)*: adds `clock::SystemClock`, which reads the
-//!   system's clock, and enables the `std` features of `nitori_call`,
-//!   `nitori_io`, and `nitori_sync`.
+//!   system's clock, and enables standard library support in all direct
+//!   dependencies that offer it.
 //!
 //! # Modules
 //!
@@ -164,7 +164,7 @@
 //! [RFC 9846]: https://www.rfc-editor.org/rfc/rfc9846.html
 //! [RFC 9001]: https://www.rfc-editor.org/rfc/rfc9001.html
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(impl_trait_in_assoc_type)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -175,7 +175,7 @@
 )]
 
 extern crate alloc;
-#[cfg(all(feature = "std", not(test)))]
+#[cfg(test)]
 extern crate std;
 
 pub mod alert;
@@ -299,8 +299,8 @@ mod width;
 /// };
 ///
 /// fn server<C: TlsCrypto + Clone>(early: ServerEarlySecret<C, ()>, agreement: ServerKeyAgreement, finished: &HandshakeMessage) {
-///     let (master, _, _) = early.server_hello(agreement, &[]).handshake.server_finished();
-///     let _ = master.client_finished(finished);
+///     let server = early.server_hello(agreement, &[]).handshake.server_finished();
+///     let _ = server.main.client_finished(finished);
 /// }
 ///
 /// fn client<C: TlsCrypto + Clone>(authenticated: Authenticated<C>, finished: &HandshakeMessage) {

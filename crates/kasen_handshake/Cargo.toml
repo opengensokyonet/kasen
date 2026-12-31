@@ -14,9 +14,17 @@ all-features = true
 
 [features]
 default = ["std"]
-# `SystemClock`, and the `std` features of nitori_call, nitori_io and
-# nitori_sync.
-std = ["nitori_call/std", "nitori_io/std", "nitori_sync/std", "time/std"]
+# SystemClock and standard library support in direct dependencies.
+std = [
+    "bytes/std",
+    "nitori_call/std",
+    "nitori_io/std",
+    "nitori_sync/std",
+    "rustls-pki-types/std",
+    "rustls-webpki/std",
+    "snafu/std",
+    "time/std",
+]
 
 [dependencies]
 bytes.workspace = true
