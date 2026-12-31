@@ -395,7 +395,10 @@ macro_rules! client_handshake {
             (),
             ServerTarget::from_host_name($host).unwrap(),
             Some(ProtocolNameList::new(vec![h3()]).unwrap()),
-            ClientHandshakeSettings::default(),
+            ClientHandshakeSettings {
+                early_data: true,
+                ..Default::default()
+            },
         )
     }};
 }

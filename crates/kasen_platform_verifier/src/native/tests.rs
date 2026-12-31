@@ -316,12 +316,6 @@ fn windows_supplemental_checks() {
     for leaf in [P256, P384, RSA2048, SHA1, RSA1024] {
         cryptoapi::check_dns_name(&target, leaf).unwrap();
     }
-    for leaf in [CN_ONLY, WRONG_SAN] {
-        assert!(matches!(
-            cryptoapi::check_dns_name(&target, leaf),
-            Err(VerifyError::Name { .. })
-        ));
-    }
     for leaf in [P256, P384, RSA2048] {
         cryptoapi::check_key(x509::spki(leaf).unwrap(), 0).unwrap();
     }
@@ -329,6 +323,41 @@ fn windows_supplemental_checks() {
         cryptoapi::check_key(x509::spki(RSA1024).unwrap(), 0),
         Err(VerifyError::Policy { .. })
     ));
+}
+
+#[test]
+fn windows_dns_check_preserves_webpki_sources() {
+    use kasen_handshake::verify::{WebPkiError, verify_server_name};
+
+    fn assert_worker_error<T: Error + Send + Sync + 'static>() {}
+    assert_worker_error::<VerifyError>();
+
+    let target = ServerTarget::from_host_name("SERVER.test.").unwrap();
+    let malformed = &[0x30][..];
+    let parse_error = verify_server_name(&target, malformed).unwrap_err();
+    for leaf in [CN_ONLY, WRONG_SAN, malformed] {
+        let expected = verify_server_name(&target, leaf).unwrap_err();
+        assert_eq!(expected == parse_error, leaf == malformed);
+        let error = cryptoapi::check_dns_name(&target, leaf).unwrap_err();
+        let error = native_error::<VerifyError>(error);
+        assert_eq!(error.alert(), AlertDescription::BAD_CERTIFICATE);
+        assert_eq!(error.to_string(), "system CA verification failed");
+        let chain = error
+            .source()
+            .unwrap()
+            .downcast_ref::<VerifyCertificateChainError<VerifyError, !>>()
+            .unwrap();
+        assert!(
+            matches!(chain, VerifyCertificateChainError::Name { source } if source == &expected)
+        );
+        let cause = chain
+            .source()
+            .unwrap()
+            .downcast_ref::<WebPkiError>()
+            .unwrap();
+        assert_eq!(cause.get(), expected.get());
+        assert_eq!(cause.to_string(), expected.to_string());
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -365,9 +394,18 @@ fn offline_native_signature_strength_and_dns_san() {
     }
     for (case, leaf) in [("CN only", CN_ONLY), ("wrong DNS SAN", WRONG_SAN)] {
         let result = verify(leaf);
-        assert!(
-            matches!(result, Err(VerifyError::Name { .. })),
-            "{case}: {result:?}"
-        );
+        match result.unwrap_err() {
+            VerifyError::Name { .. } => {}
+            #[cfg(windows)]
+            VerifyError::WebPki {
+                source: VerifyCertificateChainError::Name { source },
+            } => {
+                assert_eq!(
+                    source,
+                    kasen_handshake::verify::verify_server_name(&target, leaf).unwrap_err()
+                );
+            }
+            other => panic!("{case}: {other:?}"),
+        }
     }
 }

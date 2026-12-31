@@ -137,6 +137,12 @@ impl Endpoints {
         }
     }
 
+    pub(super) fn client_with_early_data(&self) -> ClientConfig {
+        let mut client = self.client();
+        client.settings.early_data = true;
+        client
+    }
+
     pub(super) fn client(&self) -> ClientConfig {
         ClientHandshakeConfiguration {
             backend: AwsLcBackend,

@@ -211,7 +211,7 @@ fn early(role: &str) {
                 if role == "server" {
                     let stream = connect_with_early_data(
                         io,
-                        endpoints.client(),
+                        endpoints.client_with_early_data(),
                         compatibility().with_early_data(true),
                         Bytes::from_static(b"early"),
                     )

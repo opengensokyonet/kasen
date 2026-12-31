@@ -405,12 +405,34 @@ fn end_of_early_data_has_a_record_only_empty_body() {
     wire.sync_read_end_of_early_data_unpin().unwrap();
     assert_eq!(wire, &[20]);
     assert_eq!(END_OF_EARLY_DATA, [5, 0, 0, 0]);
-    for bytes in [[5, 0, 0, 1, 1], [20, 0, 0, 0, 2]] {
+    for bytes in [[20, 0, 0, 1, 1], [20, 0, 0, 0, 2]] {
         let mut wire = bytes.as_slice();
         let error = wire.sync_read_end_of_early_data_unpin().unwrap_err();
-        assert!(
-            matches!(error,ReadHandshakeMessageError::Unexpected {source} if source.message_type().get() == bytes[0])
-        );
+        assert_eq!(error.alert(), AlertDescription::UNEXPECTED_MESSAGE);
+        let ReadHandshakeMessageError::Unexpected { source } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(source.message_type(), HandshakeType::FINISHED);
         assert_eq!(wire, &bytes[4..]);
+    }
+}
+
+#[test]
+fn nonempty_end_of_early_data_is_a_decode_error() {
+    use super::codec::ReadEndOfEarlyDataHostExt as _;
+    for len in [1u32, 256, 65536, 0xff_ffff] {
+        let [_, a, b, c] = len.to_be_bytes();
+        let bytes = [5, a, b, c, 42];
+        let mut wire = bytes.as_slice();
+        let error = wire.sync_read_end_of_early_data_unpin().unwrap_err();
+        assert_eq!(wire, &[42]);
+        assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
+        assert!(error.host_error().is_none());
+        let error = error.split_host_error().unwrap();
+        assert_eq!(error.alert(), AlertDescription::DECODE_ERROR);
+        let ReadHandshakeMessageError::NonEmptyEndOfEarlyData { source } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(source.length(), len);
     }
 }

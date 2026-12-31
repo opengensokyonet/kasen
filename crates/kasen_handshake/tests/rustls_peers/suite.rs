@@ -627,7 +627,10 @@ mod client {
             Arc::clone(&key_log),
             ServerTarget::from_host_name("example.com").unwrap(),
             Some(ProtocolNameList::new(vec![h3()]).unwrap()),
-            ClientHandshakeSettings::default(),
+            ClientHandshakeSettings {
+                early_data: true,
+                ..Default::default()
+            },
         );
         let mut call = pin!(LentCall::<ClientSide, _>::new(Connect::new(handshake)));
         let mut peer = Peer::new(

@@ -41,6 +41,7 @@ kasen_handshake = { version = "0.1.0-alpha.1", default-features = false }
   - Cryptographic backend implementing `crypto::TlsCrypto` (for example `nitori_crypto_aws_lc::AwsLcBackend`).
   - Cipher suite and key-share offering (`client::offering::PreferenceOffering`).
   - Session ticket store (`client::ticket::TakeOnceTicketMap`).
+  - Both profiles disable 0-RTT by default. Set `ClientHandshakeSettings { early_data: true, ..Default::default() }` only for replay-safe data. PSK resumption works with 0-RTT disabled.
   - Server target (`client::ServerTarget`) and optional ALPN list (`extension::alpn::ProtocolNameList`).
   - Wall-clock capability (`clock::SystemClock` with `std`, or `clock::ManualClock` / custom `clock::Clock`).
   - Certificate verifier implementing `verify::CertificateVerifier`: use `verify::WebPkiVerifier` (with optional RFC 6962 Certificate Transparency policy) for host-managed trust anchors, or [`kasen_platform_verifier::PlatformVerifier`](https://docs.rs/kasen_platform_verifier) for OS-native trust stores on Linux, Windows, and macOS.

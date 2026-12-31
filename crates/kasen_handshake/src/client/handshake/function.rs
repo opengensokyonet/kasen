@@ -64,10 +64,11 @@ use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 /// It first checks what the host set up, as
 /// [`check_configuration`] does. It discards tickets refused by
 /// [`CertificateVerifier::allow_resumption`] before writing the first
-/// ClientHello. Without a ticket it performs a full handshake. It hands
-/// the connection the 0-RTT key once the ClientHello is written, the
-/// Handshake keys once the ServerHello is checked
-/// and the 1-RTT keys once its own Finished is written, and moves to a level
+/// ClientHello. Without a ticket it performs a full handshake. If the
+/// client opts in and offers 0-RTT, the connection receives the 0-RTT key
+/// once the ClientHello is written. It receives the Handshake keys once
+/// the ServerHello is checked and the 1-RTT keys once its own Finished is
+/// written, and moves to a level
 /// only after that. When the server rejects 0-RTT, the connection learns of it
 /// at once.
 ///

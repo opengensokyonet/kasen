@@ -1,4 +1,5 @@
-use crate::{ServerTarget, VerifyError, x509};
+use crate::{ServerTarget, VerifyCertificateChainError, VerifyError, WebPkiSnafu, x509};
+use snafu::ResultExt;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::*;
@@ -29,9 +30,9 @@ mod codes {
 }
 
 pub(crate) fn check_dns_name(target: &ServerTarget, leaf: &[u8]) -> Result<(), VerifyError> {
-    kasen_handshake::verify::verify_server_name(target, leaf).map_err(|_| VerifyError::Name {
-        code: CERT_E_CN_NO_MATCH,
-    })
+    kasen_handshake::verify::verify_server_name(target, leaf)
+        .map_err(|source| VerifyCertificateChainError::Name { source })
+        .context(WebPkiSnafu)
 }
 
 pub(crate) fn check_key(spki: &[u8], index: usize) -> Result<(), VerifyError> {

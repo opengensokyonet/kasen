@@ -99,7 +99,6 @@ fn support(backend: &impl SignatureVerify) -> VerifierSupport {
 
 // Native tasks never carry a Linux revocation error. Widen the result only
 // after joining, so the host's R::Error need not implement Send.
-#[cfg(any(windows, target_os = "macos"))]
 fn native_error<E: std::error::Error + CallsForAlert + 'static>(
     error: VerifyError,
 ) -> VerifyError<E> {
@@ -120,8 +119,18 @@ fn native_error<E: std::error::Error + CallsForAlert + 'static>(
         VerifyError::LeafKey { source } => VerifyError::LeafKey { source },
         VerifyError::System { operation, code } => VerifyError::System { operation, code },
         VerifyError::Join { source } => VerifyError::Join { source },
-        VerifyError::WebPki { .. } => {
-            unreachable!("only Linux delegates path validation to webpki")
+        VerifyError::WebPki { source } => {
+            use VerifyCertificateChainError as Chain;
+            let source = match source {
+                Chain::Name { source } => Chain::Name { source },
+                Chain::NoCertificate => Chain::NoCertificate,
+                Chain::EndEntity { source } => Chain::EndEntity { source },
+                Chain::Path { source } => Chain::Path { source },
+                Chain::Distrusted { position } => Chain::Distrusted { position },
+                Chain::LeafKey { source } => Chain::LeafKey { source },
+                Chain::Revocation { source } | Chain::Transparency { source } => match source {},
+            };
+            VerifyError::WebPki { source }
         }
     }
 }

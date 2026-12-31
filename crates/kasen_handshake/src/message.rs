@@ -559,11 +559,14 @@ pub mod codec {
             .await
             .context(read_handshake_message_error::HeaderSnafu)?
             .value;
-        if header != END_OF_EARLY_DATA {
-            return Err(UnexpectedMessageError {
-                message_type: HandshakeType(header[0]),
-            }
-            .into());
+        let message_type = HandshakeType(header[0]);
+        if message_type != HandshakeType::END_OF_EARLY_DATA {
+            return Err(UnexpectedMessageError { message_type }.into());
+        }
+        // RFC 8446 §§4.5, 6.2: the body is empty by definition.
+        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        if len != 0 {
+            return Err(NonEmptyEndOfEarlyDataError { len }.into());
         }
         Ok(())
     }
@@ -650,7 +653,7 @@ pub mod codec {
         })
     }
 
-    /// Failures that [`read_handshake_message`] can produce.
+    /// Failures of the handshake message readers.
     #[derive(Debug, Snafu)]
     #[snafu(module(read_handshake_message_error), visibility(pub(crate)))]
     pub enum ReadHandshakeMessageError<E> {
@@ -665,6 +668,12 @@ pub mod codec {
         Unexpected {
             /// The type.
             source: UnexpectedMessageError,
+        },
+        /// EndOfEarlyData declared a nonempty body.
+        #[snafu(transparent)]
+        NonEmptyEndOfEarlyData {
+            /// The invalid body length.
+            source: NonEmptyEndOfEarlyDataError,
         },
         /// The message is longer than the limit for its type.
         #[snafu(transparent)]
@@ -681,15 +690,15 @@ pub mod codec {
     }
 
     impl<E> ReadHandshakeMessageError<E> {
-        /// The alert the failure calls for: unexpected_message for a type
-        /// that is not received, illegal_parameter for a message above its
-        /// limit, decode_error for a Finished above the length of the hash,
-        /// which is not of its syntax (RFC 9846 §4.5.3, §6), and for a stream
-        /// that ends within a message, and internal_error when the receiver
-        /// fails.
+        /// An unexpected type calls for `unexpected_message`. A nonempty
+        /// EndOfEarlyData, a Finished longer than its hash, or a stream
+        /// ending within a message calls for `decode_error` (RFC 8446 §4.5,
+        /// RFC 9846 §§4.5.3, 6). Other length limit violations call for
+        /// `illegal_parameter` and receiver failures for `internal_error`.
         pub fn alert(&self) -> AlertDescription {
             match self {
                 Self::Unexpected { .. } => AlertDescription::UNEXPECTED_MESSAGE,
+                Self::NonEmptyEndOfEarlyData { .. } => AlertDescription::DECODE_ERROR,
                 Self::TooLong { source } => match source.message_type() {
                     ReceivedMessageType::Finished => AlertDescription::DECODE_ERROR,
                     _ => AlertDescription::ILLEGAL_PARAMETER,
@@ -705,7 +714,9 @@ pub mod codec {
         pub fn host_error(&self) -> Option<&E> {
             match self {
                 Self::Header { source } | Self::Body { source } => source.host_error(),
-                Self::Unexpected { .. } | Self::TooLong { .. } => None,
+                Self::Unexpected { .. }
+                | Self::NonEmptyEndOfEarlyData { .. }
+                | Self::TooLong { .. } => None,
             }
         }
 
@@ -732,6 +743,9 @@ pub mod codec {
                     source: array(source)?,
                 },
                 Self::Unexpected { source } => ReadHandshakeMessageError::Unexpected { source },
+                Self::NonEmptyEndOfEarlyData { source } => {
+                    ReadHandshakeMessageError::NonEmptyEndOfEarlyData { source }
+                }
                 Self::TooLong { source } => ReadHandshakeMessageError::TooLong { source },
             })
         }
@@ -750,6 +764,20 @@ pub mod codec {
         /// The type of the message.
         pub const fn message_type(self) -> HandshakeType {
             self.message_type
+        }
+    }
+
+    /// EndOfEarlyData must have a zero-length body (RFC 8446 §4.5).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+    #[snafu(display("EndOfEarlyData declares {len} bytes instead of zero"))]
+    pub struct NonEmptyEndOfEarlyDataError {
+        len: u32,
+    }
+
+    impl NonEmptyEndOfEarlyDataError {
+        /// The nonzero body length from the header.
+        pub const fn length(self) -> u32 {
+            self.len
         }
     }
 

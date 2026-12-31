@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn default_client_resumes_without_offering_0_rtt() {
+    let endpoints = Endpoints::new();
+    connect!(&endpoints, Wire::new(), "example.com", unchanged);
+    let mut client = client_handshake!(&endpoints, "example.com");
+    client.0.settings = ClientHandshakeSettings::default();
+    let second = connect!(@run server_handshake!(&endpoints), client, Wire::new(), unchanged);
+    let resumed = agreed(&second.server_events, &second.client_events);
+    assert!(resumed.resumed && !resumed.zero_rtt);
+    assert_eq!(resumed.early_data, EarlyDataOutcome::NotOffered);
+}
+
+#[test]
 fn a_ticket_resumes_with_0_rtt_accepted() {
     let endpoints = Endpoints::new();
     let first = connect!(&endpoints, Wire::new(), "example.com", unchanged);

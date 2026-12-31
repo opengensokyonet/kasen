@@ -190,7 +190,8 @@ pub enum VerifyError<E: std::error::Error + CallsForAlert + 'static = !> {
         /// Zero-based index in the OS-selected path, leaf first.
         index: usize,
     },
-    /// Verification with the Linux root snapshot failed.
+    /// Verification with the Linux root snapshot or the supplemental
+    /// DNS name check on Windows failed.
     #[snafu(display("system CA verification failed"))]
     WebPki {
         /// The path, name, key or revocation failure.

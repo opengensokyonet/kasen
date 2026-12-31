@@ -92,21 +92,19 @@ pub trait ClientTransport: ReceiverFamily {
 }
 
 /// The fixed choices of a client's handshake.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientHandshakeSettings {
     /// The limits on the messages the client receives.
     pub limits: MessageLimits,
-    /// Whether to offer 0-RTT when the ticket allows it.
+    /// Whether to offer 0-RTT when the ticket allows it. Defaults to false
+    /// for both QUIC and TLS records. Enable only for replay-safe data
+    /// (RFC 8446 §8). Record transports must also enable early output.
     pub early_data: bool,
 }
 
-impl Default for ClientHandshakeSettings {
-    fn default() -> Self {
-        Self {
-            limits: MessageLimits::default(),
-            early_data: true,
-        }
-    }
+#[test]
+fn client_handshake_settings_disable_early_data_by_default() {
+    assert!(!ClientHandshakeSettings::default().early_data);
 }
 
 /// Who the server is, as the client knows it once the handshake completes.

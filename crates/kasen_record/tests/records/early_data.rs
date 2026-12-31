@@ -2,7 +2,7 @@
 //! handshake keys, including both forms of rejection in RFC 8446 §4.2.10.
 use super::{
     CCS, Endpoints, H1, H2, SESSION,
-    boundaries::expect_unexpected_message,
+    boundaries::expect_alert,
     compatibility,
     interop::{self, Peer, exchange},
     receive, send,
@@ -52,7 +52,7 @@ fn with_ticket(limit: u32) -> Endpoints {
 fn removing_the_root_withholds_both_the_psk_and_the_early_request() {
     use kasen_handshake::message::client_hello::{ClientHelloExtension, codec::read_client_hello};
     let endpoints = with_ticket(5);
-    let config = endpoints.client();
+    let config = endpoints.client_with_early_data();
     config.verifier.anchors().replace([]).unwrap();
     let (a, b) = pair(1);
     let sent = a.output.clone();
@@ -103,7 +103,7 @@ fn exact_limit_across_records_can_be_accepted_declined_or_retried() {
         let (client, server) = run(
             connect_with_early_data(
                 a,
-                endpoints.client(),
+                endpoints.client_with_early_data(),
                 compatibility().with_early_data(true),
                 data.clone(),
             ),
@@ -146,7 +146,11 @@ fn ordinary_connect_never_sends_early_data() {
     let endpoints = with_ticket(7);
     let (a, b) = pair(usize::MAX);
     let (client, server) = run(
-        connect(a, endpoints.client(), compatibility().with_early_data(true)),
+        connect(
+            a,
+            endpoints.client_with_early_data(),
+            compatibility().with_early_data(true),
+        ),
         accept(
             b,
             endpoints.server(H2, NamedGroup::X25519),
@@ -171,7 +175,7 @@ fn invalid_server_hello_during_early_output_gets_a_plaintext_fatal_alert() {
     let reply = b.output.clone();
     let mut client = std::pin::pin!(connect_with_early_data(
         a,
-        endpoints.client(),
+        endpoints.client_with_early_data(),
         compatibility().with_early_data(true),
         Bytes::from_static(b"early"),
     ));
@@ -224,7 +228,7 @@ fn zero_limit_skips_early_data_from_an_old_ticket_and_resumes() {
     let (client, server) = run(
         connect_with_early_data(
             a,
-            endpoints.client(),
+            endpoints.client_with_early_data(),
             compatibility().with_early_data(true),
             Bytes::from_static(b"early"),
         ),
@@ -253,7 +257,7 @@ fn oversized_early_request_fails_locally_without_writing() {
     let sent = a.output.clone();
     let Err(error) = ready(connect_with_early_data(
         a,
-        endpoints.client(),
+        endpoints.client_with_early_data(),
         compatibility().with_early_data(true),
         Bytes::from_static(b"12345"),
     )) else {
@@ -292,7 +296,7 @@ fn rustls_server_accepts_or_rejects_a_kasen_request() {
         let (client, mut peer) = run(
             connect_with_early_data(
                 a,
-                endpoints.client(),
+                endpoints.client_with_early_data(),
                 compatibility().with_early_data(true),
                 Bytes::from_static(b"hello"),
             ),
@@ -377,11 +381,20 @@ fn kasen_server_accepts_or_rejects_multiple_rustls_records() {
 fn authenticated_invalid_end_of_early_data_is_fatal() {
     // Each entry starts with the desired inner content type. rustls seals
     // these records with the early traffic key before the server flight.
-    for records in [
-        vec![vec![22, 5, 0, 0, 1, 42]], // nonempty EndOfEarlyData
-        vec![vec![22, 20, 0, 0, 0]],    // Finished under the wrong key
-        vec![vec![22, 5, 0, 0, 0, 20]], // trailing partial message
-        vec![vec![22, 5, 0], vec![23, 42], vec![22, 0, 0]], // interleaved data
+    for (records, expected) in [
+        // Nonempty EndOfEarlyData, contiguous or split across records.
+        (vec![vec![22, 5, 0, 0, 1, 42]], Alert::DECODE_ERROR),
+        (
+            vec![vec![22, 5, 0], vec![22, 0, 2, 42, 43]],
+            Alert::DECODE_ERROR,
+        ),
+        // Finished under the wrong key, a trailing message, or interleaved data.
+        (vec![vec![22, 20, 0, 0, 0]], Alert::UNEXPECTED_MESSAGE),
+        (vec![vec![22, 5, 0, 0, 0, 20]], Alert::UNEXPECTED_MESSAGE),
+        (
+            vec![vec![22, 5, 0], vec![23, 42], vec![22, 0, 0]],
+            Alert::UNEXPECTED_MESSAGE,
+        ),
     ] {
         let endpoints = Endpoints::with_early_data();
         let mut client =
@@ -396,14 +409,14 @@ fn authenticated_invalid_end_of_early_data_is_fatal() {
                 endpoints.server(H2, NamedGroup::X25519),
                 server_options(128),
             ),
-            expect_unexpected_message(b, client),
+            expect_alert(b, client, expected),
         );
         let Err(error) = server else {
             panic!("invalid early handshake accepted")
         };
         assert_eq!(
             error.alert().or_else(|| error.transport()?.alert()),
-            Some(Alert::UNEXPECTED_MESSAGE),
+            Some(expected),
             "{error:?}"
         );
     }
@@ -422,7 +435,7 @@ fn over_limit_payload_is_fatal_even_if_ticket_limit_has_since_increased() {
                 endpoints.server(H2, NamedGroup::X25519),
                 server_options(8).with_early_data(enabled),
             ),
-            expect_unexpected_message(b, client),
+            expect_alert(b, client, Alert::UNEXPECTED_MESSAGE),
         );
         let Err(error) = server else {
             panic!("exceeded the original ticket limit")
@@ -449,7 +462,7 @@ fn rejected_record_count_is_bounded_even_before_the_second_hello() {
         let reply = b.output.clone();
         cancel(connect_with_early_data(
             a,
-            endpoints.client(),
+            endpoints.client_with_early_data(),
             compatibility().with_early_data(true),
             Bytes::from_static(b"x"),
         ));
@@ -489,17 +502,20 @@ fn rejected_record_count_is_bounded_even_before_the_second_hello() {
 
 #[test]
 fn no_ticket_or_disabled_client_never_replays_the_request() {
-    for (endpoints, enabled) in [
-        (Endpoints::new(), true),
-        (with_ticket(5), false),
-        (with_ticket(0), true),
+    for (endpoints, handshake_enabled, record_enabled) in [
+        (Endpoints::new(), true, true),
+        (with_ticket(5), false, true),
+        (with_ticket(5), true, false),
+        (with_ticket(0), true, true),
     ] {
         let (a, b) = pair(1);
+        let mut config = endpoints.client();
+        config.settings.early_data = handshake_enabled;
         let (client, server) = run(
             connect_with_early_data(
                 a,
-                endpoints.client(),
-                compatibility().with_early_data(enabled),
+                config,
+                compatibility().with_early_data(record_enabled),
                 Bytes::from_static(b"early"),
             ),
             accept(
@@ -533,7 +549,7 @@ fn both_flights_can_progress_through_bounded_pipes() {
         let (client, server) = run(
             connect_with_early_data(
                 a,
-                endpoints.client(),
+                endpoints.client_with_early_data(),
                 compatibility().with_early_data(true),
                 data.clone(),
             ),
@@ -564,7 +580,7 @@ fn admission_spends_the_ticket_before_reading_early_ciphertext() {
     let sent = a.output.clone();
     cancel(connect_with_early_data(
         a,
-        endpoints.client(),
+        endpoints.client_with_early_data(),
         compatibility().with_early_data(true),
         Bytes::from_static(b"request"),
     ));
@@ -604,7 +620,7 @@ fn stale_age_declines_early_data_but_can_still_resume() {
     let (client, server) = run(
         connect_with_early_data(
             a,
-            endpoints.client(),
+            endpoints.client_with_early_data(),
             compatibility().with_early_data(true),
             Bytes::from_static(b"hello"),
         ),
@@ -627,7 +643,7 @@ fn a_prior_ticket_cannot_replace_required_client_authentication() {
     let (client, server) = run(
         connect_with_early_data(
             a,
-            endpoints.client(),
+            endpoints.client_with_early_data(),
             compatibility().with_early_data(true),
             Bytes::from_static(b"hello"),
         ),

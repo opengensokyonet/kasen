@@ -248,7 +248,7 @@ impl ContextState {
                     new_session_ticket: MessageLimit::new(64 * 1024).unwrap(),
                     ..MessageLimits::default()
                 },
-                ..ClientHandshakeSettings::default()
+                early_data: true,
             },
         }
     }

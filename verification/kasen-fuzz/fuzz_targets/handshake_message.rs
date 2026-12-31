@@ -289,6 +289,9 @@ fn outcome(read: Result<HandshakeMessage, ReadHandshakeMessageError<!>>) -> Outc
             Outcome::Unexpected(source.message_type().get()),
             AlertDescription::UNEXPECTED_MESSAGE,
         ),
+        ReadHandshakeMessageError::NonEmptyEndOfEarlyData { .. } => {
+            unreachable!("the general reader rejects EndOfEarlyData by type")
+        }
         ReadHandshakeMessageError::TooLong { source } => {
             let kind = source.message_type().handshake_type().get();
             let outcome = Outcome::TooLong {

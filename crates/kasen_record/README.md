@@ -114,6 +114,8 @@ where
 
 `TlsStream` provides an authenticated byte stream; it does not frame HTTP itself. For HTTPS/1.1, negotiate `http/1.1` and pass the `TlsStream` to [`kyouko`](https://github.com/opengensokyonet/kyouko). For HTTPS/2, negotiate `h2` and pass the `TlsStream` to [`kosuzu`](https://github.com/opengensokyonet/kosuzu). See the [Open Gensokyo Network documentation](https://opengensokyo.net/docs/) for protocol guides.
 
+Client 0-RTT is disabled by default. For replay-safe requests, set `config.settings.early_data = true` and pass `options.with_early_data(true)` to `connect_with_early_data`. Ordinary `connect` never sends early data.
+
 On the server side, use `kasen_record::accept` with `ServerHandshakeConfiguration`, `SniTargets`, and `CertifiedKey`. Complete runnable client/server, PSK resumption, 0-RTT early data, mTLS, and `rustls` interop tests live in `crates/kasen_record/tests/records/endpoints.rs` and `crates/kasen_record/tests/records/interop.rs`.
 
 See [docs.rs/kasen_record](https://docs.rs/kasen_record) for API documentation.

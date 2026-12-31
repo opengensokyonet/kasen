@@ -72,7 +72,11 @@ fn server_hello_and_retry_must_end_the_record() {
     }
 }
 
-pub(super) async fn expect_unexpected_message(mut io: Io, tls: impl Into<Connection>) {
+pub(super) async fn expect_alert(
+    mut io: Io,
+    tls: impl Into<Connection>,
+    expected: AlertDescription,
+) {
     let mut tls = tls.into();
     loop {
         let mut bytes = Vec::new();
@@ -91,10 +95,7 @@ pub(super) async fn expect_unexpected_message(mut io: Io, tls: impl Into<Connect
         while !input.is_empty() {
             assert_ne!(tls.read_tls(&mut input).unwrap(), 0);
             if let Err(error) = tls.process_new_packets() {
-                assert_eq!(
-                    error,
-                    rustls::Error::AlertReceived(rustls::AlertDescription::UnexpectedMessage)
-                );
+                assert_eq!(error, rustls::Error::AlertReceived(expected.get().into()));
                 return;
             }
         }
@@ -117,7 +118,7 @@ fn server_finished_must_end_the_record() {
     let (a, b) = pair(usize::MAX);
     let (result, ()) = run(
         connect(a, Endpoints::new().client(), Default::default()),
-        expect_unexpected_message(b, peer),
+        expect_alert(b, peer, AlertDescription::UNEXPECTED_MESSAGE),
     );
     assert_boundary(result);
 }
@@ -144,7 +145,7 @@ fn client_finished_must_end_the_record() {
             Endpoints::new().server(H2, NamedGroup::X25519),
             Default::default(),
         ),
-        expect_unexpected_message(b, peer),
+        expect_alert(b, peer, AlertDescription::UNEXPECTED_MESSAGE),
     );
     assert_boundary(result);
 }

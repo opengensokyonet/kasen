@@ -132,7 +132,10 @@ fn run_resumption_with_tampered_ee(
         (),
         ServerTarget::from_host_name("example.com").unwrap(),
         Some(ProtocolNameList::new(client_protocols).unwrap()),
-        ClientHandshakeSettings::default(),
+        ClientHandshakeSettings {
+            early_data: true,
+            ..Default::default()
+        },
     );
     let mut server = pin!(LentCall::<ServerSide, _>::new(Serve::new(
         server,

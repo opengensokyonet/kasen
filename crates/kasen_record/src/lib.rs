@@ -139,8 +139,9 @@
 //!
 //! # Early data
 //!
-//! Use [`connect_with_early_data`] and [`ClientRecordOptions::with_early_data`]
-//! only for requests safe to replay. Retain a copy if a retry is needed; the
+//! For replay-safe requests, set `config.settings.early_data = true`
+//! (disabled by default) and pass `options.with_early_data(true)` to
+//! [`connect_with_early_data`]. Retain a copy if a retry is needed. The
 //! library never retries. Inspect [`TlsStream::early_data_accepted`]. On
 //! servers, set [`ServerRecordOptions::with_max_early_data_size`] and supply
 //! a ticket policy providing replay protection, such as
