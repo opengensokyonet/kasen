@@ -85,6 +85,7 @@ type View<'a, 'v, W> = Pin<&'a mut <W as ReceiverFamily>::ReceiverView<'v>>;
 
 /// A side whose connection the calls below look into.
 pub trait Recording: ReceiverFamily {
+    /// Borrow the connection state through a receiver view.
     fn connection<'a, 'v>(view: View<'a, 'v, Self>) -> &'a mut ConnectionState
     where
         Self: 'v;
@@ -385,10 +386,12 @@ where
 
 /// The configuration of the server's function, built from its parts.
 pub struct ServerHandshake<B, N, K, L, S, P, Z, G>(
+    /// The configuration passed to the server function.
     pub ServerHandshakeConfiguration<B, N, K, L, S, P, Z, G, (), ()>,
 );
 
 impl<B, N, K, L, S, P, Z, G> ServerHandshake<B, N, K, L, S, P, Z, G> {
+    /// Assemble the server configuration without a ticket failure observer.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: B,
@@ -419,10 +422,12 @@ impl<B, N, K, L, S, P, Z, G> ServerHandshake<B, N, K, L, S, P, Z, G> {
 
 /// The configuration of the client's function, built from its parts.
 pub struct ClientHandshake<B, F, K, V, Z, G>(
+    /// The configuration passed to the client function.
     pub ClientHandshakeConfiguration<B, F, K, V, Z, G, ()>,
 );
 
 impl<B, F, K, V, Z, G> ClientHandshake<B, F, K, V, Z, G> {
+    /// Assemble the client configuration for the given target and protocol offer.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: B,
@@ -452,6 +457,7 @@ impl<B, F, K, V, Z, G> ClientHandshake<B, F, K, V, Z, G> {
 
 /// The failure of a configuration that calls for an alert.
 pub trait Fails {
+    /// The error that determines the TLS alert.
     type AlertError: CallsForAlert;
 }
 
@@ -524,7 +530,9 @@ impl TicketIssueFailureObserver<SealTicketError> for RecordTickets {
 /// What the connection holds when the server's function starts.
 #[derive(Default)]
 pub struct ServerStart {
+    /// The first message supplied by the connection, if any.
     pub first: Option<FirstMessage>,
+    /// An optional shared log of ticket issuance outcomes.
     pub tickets: Option<Arc<Mutex<Vec<TicketOutcome>>>>,
 }
 
@@ -730,6 +738,7 @@ macro_rules! server_call {
 
         #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
         impl $name {
+            /// Build a call that runs the configured server handshake.
             pub fn new<B, N, K, L, S, P, Z, G>(
                 $tls: ServerHandshake<B, N, K, L, S, P, Z, G>,
                 $($argument: $type),*
@@ -816,6 +825,7 @@ pub struct Connect;
 
 #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
 impl Connect {
+    /// Build a call that runs the configured client handshake.
     pub fn new<B, F, K, V, Z, G>(
         tls: ClientHandshake<B, F, K, V, Z, G>,
     ) -> ClientRun<

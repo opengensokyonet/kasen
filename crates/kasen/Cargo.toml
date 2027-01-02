@@ -26,3 +26,6 @@ platform-verifier = ["std", "handshake", "dep:kasen_platform_verifier"]
 kasen_handshake = { workspace = true, optional = true }
 kasen_platform_verifier = { workspace = true, optional = true }
 kasen_record = { workspace = true, optional = true }
+
+[lints]
+workspace = true

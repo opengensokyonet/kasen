@@ -167,7 +167,6 @@
 #![no_std]
 #![feature(impl_trait_in_assoc_type)]
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![warn(
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,

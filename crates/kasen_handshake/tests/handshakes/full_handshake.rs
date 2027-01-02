@@ -1,3 +1,5 @@
+//! Full handshakes with and without a HelloRetryRequest.
+
 use super::*;
 
 /// With the family of mutexes, the ready-made capabilities that connections

@@ -47,6 +47,7 @@ fn bits(bytes: &[u8]) -> Vec<u8> {
     tlv(0x03, &[&[0], bytes].concat())
 }
 
+/// Encode an Ed25519 public key as a DER SubjectPublicKeyInfo.
 pub fn spki(public_key: &[u8]) -> Vec<u8> {
     seq(&[&ed25519(), &bits(public_key)])
 }
@@ -160,6 +161,7 @@ pub fn leaf() -> Vec<u8> {
     )
 }
 
+/// A webpki verifier with a manual clock and a mutable set of trust anchors.
 pub type Verifier = WebPkiVerifier<
     AwsLcBackend,
     AnchorStore<MutexSynchronization>,
@@ -169,6 +171,7 @@ pub type Verifier = WebPkiVerifier<
     Arc<ManualClock<MutexSynchronization>>,
 >;
 
+/// Trust only the test root and check certificate validity against `clock`.
 pub fn verifier(clock: &Arc<ManualClock<MutexSynchronization>>) -> Verifier {
     WebPkiVerifier::new(
         AwsLcBackend,
@@ -180,6 +183,7 @@ pub fn verifier(clock: &Arc<ManualClock<MutexSynchronization>>) -> Verifier {
     )
 }
 
+/// The public key of the test leaf certificate.
 pub fn leaf_key() -> SubjectPublicKey {
     SubjectPublicKey::from_spki(&spki(key(2).public_key())).unwrap()
 }

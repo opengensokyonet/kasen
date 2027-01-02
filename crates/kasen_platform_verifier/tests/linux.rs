@@ -1,3 +1,5 @@
+//! Linux trust store loading, certificate verification and TLS alerts.
+
 #![cfg(target_os = "linux")]
 mod common;
 

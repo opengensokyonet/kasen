@@ -19,6 +19,7 @@ pub struct AgeAdds {
     pub withheld: usize,
 }
 
+/// A backend with a shared ticket age log and an optional key share length override.
 #[derive(Clone, Default)]
 pub struct WatchedRandomBackend(pub Arc<Mutex<AgeAdds>>, pub Option<usize>);
 
@@ -43,6 +44,7 @@ impl StartedExchange for Exchange {
 }
 
 mod token {
+    /// The issuer token for algorithms supported by the watched backend.
     pub struct Token(());
 
     impl Token {

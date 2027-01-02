@@ -31,14 +31,17 @@ struct Pipe {
     pause_at: Option<usize>,
 }
 
+/// A shared transcript and controls for one direction of the transport.
 #[derive(Clone, Default)]
 pub struct Trace(Rc<RefCell<Pipe>>);
 
 impl Trace {
+    /// Limit how many bytes the writer can leave unread.
     pub fn set_capacity(&self, capacity: usize) {
         self.0.borrow_mut().capacity = Some(capacity);
     }
 
+    /// Replace the unread part of the transcript with the edited bytes.
     pub fn edit(&self, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut pipe = self.0.borrow_mut();
         let offset = pipe.consumed;
@@ -53,14 +56,17 @@ impl Trace {
         pipe.pause_at = Some(pipe.bytes.len() + n);
     }
 
+    /// Report EOF once the reader drains the buffered bytes.
     pub fn end(&self) {
         self.0.borrow_mut().eof = true;
     }
 
+    /// The transcript length in bytes, including bytes already read.
     pub fn len(&self) -> usize {
         self.0.borrow().bytes.len()
     }
 
+    /// The number of reads that delivered bytes.
     pub fn reads(&self) -> usize {
         self.0.borrow().reads
     }
@@ -80,12 +86,15 @@ impl Trace {
     }
 }
 
+/// One endpoint of the in-memory transport.
 pub struct Io {
     input: Trace,
+    /// The transcript of bytes sent to the other endpoint.
     pub output: Trace,
     chunk: usize,
 }
 
+/// Connect two endpoints that transfer at most `chunk` bytes per read or write.
 pub fn pair(chunk: usize) -> (Io, Io) {
     let a = Trace::default();
     let b = Trace::default();

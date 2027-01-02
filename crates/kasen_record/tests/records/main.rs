@@ -1,5 +1,4 @@
 //! TLS over a byte stream, exercised through the public handshake and IO APIs.
-#![forbid(unsafe_code)]
 
 mod boundaries;
 mod controls;

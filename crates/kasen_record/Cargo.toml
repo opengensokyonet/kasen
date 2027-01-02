@@ -23,3 +23,6 @@ nitori_crypto_aws_lc.workspace = true
 nitori_sync.workspace = true
 rustls.workspace = true
 time.workspace = true
+
+[lints]
+workspace = true

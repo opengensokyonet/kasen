@@ -1,3 +1,5 @@
+//! Compare the traffic secrets logged by the handshake functions and rustls.
+
 use super::*;
 
 /// The secrets a rustls side logs, taken one connection at a time.

@@ -127,7 +127,8 @@ fn nonce() -> TicketNonce<&'static [u8]> {
 #[test]
 fn a_traffic_secret_is_as_long_as_its_hash() {
     let error = TrafficSecret::new(HashAlgorithm::Sha384, &[0; 32]).unwrap_err();
-    assert_eq!((error.expected, error.actual), (48, 32));
+    assert_eq!(error.expected(), 48);
+    assert_eq!(error.actual(), 32);
     let mut secret = TrafficSecret::zeroed(HashAlgorithm::Sha384);
     secret.as_mut_bytes().fill(0x5a);
     assert_eq!(secret.hash(), HashAlgorithm::Sha384);

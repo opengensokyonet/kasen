@@ -666,13 +666,35 @@ impl core::fmt::Debug for TrafficSecret {
 }
 
 /// A secret's length does not match the output length of its hash.
+///
+/// The lengths are read-only and always differ.
+///
+/// ```compile_fail,E0616
+/// use kasen_handshake::schedule::SecretLengthMismatchError;
+///
+/// fn change_length(error: &mut SecretLengthMismatchError) {
+///     error.actual = error.expected;
+/// }
+/// ```
 #[derive(Debug, Snafu)]
 #[snafu(display("expected a {expected}-byte secret, got {actual} bytes"))]
 pub struct SecretLengthMismatchError {
-    /// The output length of the hash.
-    pub expected: usize,
-    /// The length of the given secret.
-    pub actual: usize,
+    expected: usize,
+    actual: usize,
+}
+
+impl SecretLengthMismatchError {
+    /// The output length of the hash in bytes.
+    #[must_use]
+    pub const fn expected(&self) -> usize {
+        self.expected
+    }
+
+    /// The length of the supplied secret in bytes.
+    #[must_use]
+    pub const fn actual(&self) -> usize {
+        self.actual
+    }
 }
 
 /// The Handshake traffic secrets, as the role sends and receives.

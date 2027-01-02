@@ -12,10 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A test spawner that starts one thread per operation.
 #[derive(Clone, Default)]
 pub struct Thread(Arc<AtomicUsize>);
 
 impl Thread {
+    /// The number of operations submitted through this spawner and its clones.
     pub fn submitted(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
@@ -27,6 +29,7 @@ enum State<T> {
     Closed,
 }
 
+/// A future that receives the result of a worker thread.
 pub struct Job<T>(Arc<Mutex<State<T>>>);
 impl<T> Future for Job<T> {
     type Output = Result<T, TaskJoinError>;
@@ -87,6 +90,7 @@ impl Wake for Signal {
     }
 }
 
+/// Poll the future to completion, failing if the worker misses the deadline.
 pub fn wait<T>(future: impl Future<Output = T>) -> T {
     let (tx, rx) = mpsc::channel();
     let waker = Waker::from(Arc::new(Signal(tx)));

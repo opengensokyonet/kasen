@@ -43,9 +43,13 @@ pub enum Fault {
 /// What happened to a session ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketOutcome {
+    /// The server issued the ticket.
     Issued,
+    /// The ticket table had no free slot.
     TableFull,
+    /// The random source failed during ticket sealing.
     RandomError,
+    /// Ticket issuance failed for another reason.
     OtherError,
 }
 
@@ -109,6 +113,7 @@ impl ConnectionState {
 
 /// The transport parameters of one side, with the state of its connection.
 pub trait Parameters: Unpin + 'static {
+    /// Borrow the state shared by the transport and the handshake.
     fn connection(&mut self) -> &mut ConnectionState;
 }
 
@@ -124,6 +129,7 @@ impl Parameters for ClientParameters {
     }
 }
 
+/// The buffer index for a CRYPTO level.
 pub fn index(level: CryptoLevel) -> usize {
     match level {
         CryptoLevel::Initial => 0,
@@ -132,6 +138,7 @@ pub fn index(level: CryptoLevel) -> usize {
     }
 }
 
+/// CRYPTO levels in buffer order.
 pub const LEVELS: [CryptoLevel; 3] = [
     CryptoLevel::Initial,
     CryptoLevel::Handshake,
@@ -140,7 +147,9 @@ pub const LEVELS: [CryptoLevel; 3] = [
 
 /// What one side receives: a buffer per level and the current level.
 pub struct Incoming {
+    /// Unread CRYPTO bytes by level.
     pub levels: [VecDeque<u8>; 3],
+    /// The level the next read draws from.
     pub current: CryptoLevel,
 }
 
@@ -180,7 +189,9 @@ impl Incoming {
 
 /// What one side sends: a buffer per level and the current level.
 pub struct Outgoing {
+    /// CRYPTO bytes written at each level.
     pub levels: [Vec<u8>; 3],
+    /// The level that receives the next write.
     pub current: CryptoLevel,
 }
 
@@ -211,12 +222,19 @@ impl Outgoing {
 /// The server's connection side of the transport parameters.
 #[derive(Default)]
 pub struct ServerParameters {
+    /// The transport parameters the server sends.
     pub local: Bytes,
+    /// The client parameters accepted by the server.
     pub peer: Option<Bytes>,
+    /// Whether to allow early data when the saved parameters match.
     pub early_data: bool,
+    /// Whether to reject transport parameter negotiation.
     pub refuse: bool,
+    /// The scope used to open a resumption ticket.
     pub open_scope: ResumptionScope,
+    /// The scope returned by transport parameter negotiation.
     pub negotiated_scope: ResumptionScope,
+    /// The state of the server connection.
     pub connection: ConnectionState,
 }
 
@@ -244,21 +262,28 @@ impl ServerParameters {
 /// The client's connection side of the transport parameters.
 #[derive(Default)]
 pub struct ClientParameters {
+    /// The transport parameters the client sends.
     pub local: Bytes,
+    /// The server parameters received by the client.
     pub peer: Option<Bytes>,
     /// The scope for taking tickets; empty once the connection has closed.
     pub take_scope: ResumptionScope,
     /// The connection closes when its scope for taking tickets is read.
     pub close_at_scope: bool,
+    /// The scope for storing newly received tickets.
     pub store_scope: ResumptionScope,
+    /// The state of the client connection.
     pub connection: ConnectionState,
 }
 
 /// What one side's handshake is lent: its CRYPTO streams and its side of
 /// the transport parameters, as one receiver.
 pub struct Side<P> {
+    /// Bytes received from the peer.
     pub input: Incoming,
+    /// Bytes written for the peer.
     pub output: Outgoing,
+    /// Transport parameters and connection state for this endpoint.
     pub parameters: P,
 }
 

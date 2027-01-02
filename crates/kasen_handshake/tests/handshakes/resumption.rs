@@ -1,3 +1,5 @@
+//! Ticket resumption with 0-RTT omitted, accepted or rejected.
+
 use super::*;
 
 #[test]

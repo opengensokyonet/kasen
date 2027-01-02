@@ -39,3 +39,14 @@ openssl-probe.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustls-webpki.workspace = true
 nitori_crypto_aws_lc.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -1,3 +1,5 @@
+//! Linux verifier fixtures and per-process trust store overrides.
+
 use kasen_handshake::{
     clock::ManualClock,
     verify::{NoRevocationCheck, SpkiDistrustList},
@@ -22,6 +24,7 @@ use time::UtcDateTime;
 #[path = "../../../kasen_handshake/tests/common/pki.rs"]
 pub mod pki;
 
+/// Poll once and fail if the operation suspends.
 pub fn ready<T>(future: impl Future<Output = T>) -> T {
     let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
         panic!("in-memory operation suspended")
@@ -29,6 +32,7 @@ pub fn ready<T>(future: impl Future<Output = T>) -> T {
     value
 }
 
+/// A spawner that fails the test if Linux verification tries to offload work.
 #[derive(Clone)]
 pub struct NeverSpawn;
 impl SpawnBlocking for NeverSpawn {
@@ -42,9 +46,12 @@ impl SpawnBlocking for NeverSpawn {
     }
 }
 
+/// A clock shared between the verifier and the test.
 pub type TestClock = Arc<ManualClock<MutexSynchronization>>;
+/// The Linux verifier with a controllable clock and no worker threads.
 pub type Verifier = PlatformVerifier<AwsLcBackend, NeverSpawn, TestClock>;
 
+/// Build a verifier from the current trust store and return its clock too.
 pub fn verifier() -> (Verifier, TestClock) {
     let clock = Arc::new(ManualClock::new(
         UtcDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
@@ -60,6 +67,7 @@ pub fn verifier() -> (Verifier, TestClock) {
     (verifier, clock)
 }
 
+/// Wrap a DER certificate in a PEM certificate block.
 pub fn pem(der: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -86,17 +94,19 @@ impl Drop for Directory {
     }
 }
 
-// Only the child observes the environment override. No process-global mutation
-// races with another test, and the parent owns cleanup even on failure.
+/// Run the named test in a child with an isolated directory of trust anchors.
 pub fn isolated(name: &str, test: impl FnOnce(&Path)) {
     run_child(name, false, test)
 }
 
+/// Run the named test in a child with a single PEM file as its trust store.
 #[allow(dead_code)]
 pub fn isolated_file(name: &str, test: impl FnOnce(&Path)) {
     run_child(name, true, test)
 }
 
+// Only the child observes the environment override. No process-global mutation
+// races with another test, and the parent owns cleanup even on failure.
 fn run_child(name: &str, file_only: bool, test: impl FnOnce(&Path)) {
     const CHILD: &str = "KASEN_TEST_CA_PARENT";
     let location = |pid: u32| {

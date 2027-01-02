@@ -1,3 +1,5 @@
+//! A client that sends custom ClientHello messages and checks the server's replies.
+
 use super::{
     key_schedule::{HandshakeSecrets, Transcript},
     *,

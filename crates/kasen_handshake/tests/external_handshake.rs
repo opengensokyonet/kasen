@@ -10,10 +10,12 @@ mod common;
 // The files name the crate's public items by `crate::` paths.
 use kasen_handshake::*;
 
+/// Client handshake functions compiled against the public API.
 #[path = "../src/client/handshake/function.rs"]
 pub mod client_function;
 #[path = "../src/handshake_io.rs"]
 mod handshake_io;
+/// Server handshake function compiled against the public API.
 #[path = "../src/server/handshake/function.rs"]
 pub mod server_function;
 

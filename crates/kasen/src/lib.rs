@@ -161,8 +161,6 @@
 //! ```
 
 #![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 #[cfg(feature = "handshake")]
 pub use kasen_handshake as handshake;

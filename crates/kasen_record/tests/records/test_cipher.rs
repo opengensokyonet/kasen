@@ -14,10 +14,14 @@ use rustls::{
 };
 use std::sync::Arc;
 
+/// How to change the plaintext before encryption.
 #[derive(Clone, Copy)]
 pub enum Shape {
+    /// Append the first byte of a KeyUpdate after Finished.
     FinishedSuffix,
+    /// Use the first application byte as the content type for the remaining bytes.
     TypedPayload,
+    /// Append one byte to the application data.
     ExtraByte,
 }
 
@@ -100,6 +104,7 @@ impl Tls13AeadAlgorithm for TestCipher<&'static dyn Tls13AeadAlgorithm> {
     }
 }
 
+/// A rustls provider that applies `shape` to outbound records.
 pub fn provider(shape: Shape) -> Arc<CryptoProvider> {
     static BASE: &Tls13CipherSuite = TLS13_AES_128_GCM_SHA256.tls13().unwrap();
     static SUFFIX: Tls13CipherSuite = Tls13CipherSuite {

@@ -105,7 +105,6 @@
 //! };
 //! ```
 
-#![warn(missing_docs)]
 #![cfg_attr(any(windows, target_os = "macos"), feature(impl_trait_in_assoc_type))]
 #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
 
@@ -137,10 +136,12 @@ mod fixture;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod macos;
 #[cfg(any(windows, target_os = "macos", test))]
 mod native;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod windows;
 #[cfg(test)]
 #[path = "../tests/common/worker.rs"]

@@ -9,17 +9,22 @@ use nitori_crypto::{
 };
 use time::UtcDateTime;
 
+/// The test root certificate in DER.
 pub const CA: &[u8] = include_bytes!("../data/ca.der");
+/// The DER certificate issued for `server.test`.
 pub const LEAF: &[u8] = include_bytes!("../data/leaf.der");
 
+/// The peer certificate list, leaf first and root last.
 pub fn entries() -> [CertificateEntry<Bytes>; 2] {
     [LEAF, CA].map(|der| CertificateEntry::new(Bytes::from_static(der), vec![]).unwrap())
 }
 
+/// The server name covered by the leaf certificate.
 pub fn target() -> ServerTarget {
     ServerTarget::from_host_name("server.test").unwrap()
 }
 
+/// A clock fixed at the given Unix timestamp in seconds.
 pub struct FixedTime(pub i64);
 impl Clock for FixedTime {
     fn now(&self) -> UtcDateTime {
@@ -27,9 +32,9 @@ impl Clock for FixedTime {
     }
 }
 
-// Only capabilities are consulted. Native certificate signatures must be
-// checked by the OS even when a handshake backend advertises the scheme.
+/// Advertise signature schemes but leave certificate verification to the OS.
 pub struct Schemes;
+/// The issuer token for the schemes advertised by this backend.
 pub struct Token(());
 impl Issuer for Schemes {
     type Token = Token;
@@ -60,8 +65,7 @@ impl SignatureVerify for Schemes {
     }
 }
 
-// This backend offers no hash algorithms. Certificate hashing belongs to
-// the native engine, so there is no constructible running hash.
+/// Uninhabited because only the native engine hashes certificates.
 #[derive(Clone)]
 pub enum NoHash {}
 impl RunningHash for NoHash {

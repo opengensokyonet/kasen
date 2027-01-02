@@ -1,6 +1,4 @@
 #![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 //! TLS 1.3 record framing, encryption, and authenticated byte streams over
 //! `nitori_io`.
 //!

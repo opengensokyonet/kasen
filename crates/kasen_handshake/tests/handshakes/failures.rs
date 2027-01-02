@@ -1,3 +1,5 @@
+//! Alerts and transport failures caused by invalid handshake messages.
+
 use super::*;
 use kasen_handshake::message::codec::ReadHandshakeMessageError;
 use nitori_crypto::ServerShareError;

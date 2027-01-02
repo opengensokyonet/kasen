@@ -23,6 +23,7 @@ use nitori_crypto::{
 };
 
 mod token {
+    /// The issuer token for the backend that counts hash operations.
     pub struct Token(());
     impl Token {
         pub(super) fn new() -> Self {
