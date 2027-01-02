@@ -2,7 +2,7 @@
 
 TLS 1.3 record framing, encryption, PSK resumption, opt-in byte-limited 0-RTT early data, opt-in handshake-time client authentication (mTLS), key updates, and orderly half-close over `nitori_io`.
 
-> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` and forbids `unsafe` code. Nightly Rust (`nightly-2026-12-22`) is required through `kasen_handshake`. Also re-exported as `kasen::record` from [`kasen`](https://docs.rs/kasen).
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` and forbids `unsafe` code. Nightly Rust (`nightly-2027-01-02`) is required through `kasen_handshake`. Also re-exported as `kasen::record` from [`kasen`](https://docs.rs/kasen).
 
 ## Installation
 

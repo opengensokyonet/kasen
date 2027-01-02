@@ -4,7 +4,7 @@ TLS 1.3 handshake, record streams, and OS-native certificate verification for [O
 
 `kasen` is a thin umbrella crate re-exporting the modular `kasen_*` subcrates behind Cargo features.
 
-> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Nightly Rust (`nightly-2026-12-22`) is required.
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Nightly Rust (`nightly-2027-01-02`) is required.
 
 ## Feature flags
 

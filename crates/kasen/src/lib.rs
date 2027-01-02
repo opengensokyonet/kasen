@@ -7,7 +7,7 @@
 //! `kasen_platform_verifier`) directly to minimize dependency edges.
 //!
 //! **Early preview (`0.1.0-alpha.2`):** APIs are experimental and may change
-//! before stability. Nightly Rust (`nightly-2026-12-22`) is required for crates
+//! before stability. Nightly Rust (`nightly-2027-01-02`) is required for crates
 //! that use `impl_trait_in_assoc_type`.
 //!
 //! # Feature flags

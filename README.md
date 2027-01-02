@@ -332,7 +332,7 @@ See the full runnable integration suites in [`crates/kasen_record/tests/records/
 
 ## Development
 
-Install [rustup](https://rustup.rs/) and Python 3. `rust-toolchain.toml` pins `nightly-2026-12-22` with `rustfmt`, `clippy`, and the `x86_64-unknown-none` target. Run commands from the repository root so `rustup` selects the pinned toolchain. Nightly language features (`impl_trait_in_assoc_type`) are required by `kasen_handshake` and by `kasen_platform_verifier` on Windows and macOS. The `nitori_crypto_aws_lc` dev-dependency also requires a C compiler and CMake.
+Install [rustup](https://rustup.rs/) and Python 3. `rust-toolchain.toml` pins `nightly-2027-01-02` with `rustfmt`, `clippy`, and the `x86_64-unknown-none` target. Run commands from the repository root so `rustup` selects the pinned toolchain. Nightly language features (`impl_trait_in_assoc_type`) are required by `kasen_handshake` and by `kasen_platform_verifier` on Windows and macOS. The `nitori_crypto_aws_lc` dev-dependency also requires a C compiler and CMake.
 
 Build local API documentation:
 
