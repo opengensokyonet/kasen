@@ -1,6 +1,6 @@
 //! OS-native TLS server certificate verification for `kasen_handshake`.
 //!
-//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! **Early preview (`0.1.0-alpha.2`):** Experimental API that may change
 //! before stability. Requires `std`, supports Linux, Windows, and macOS only
 //! (other targets fail to compile), and requires nightly Rust on Windows and
 //! macOS (`impl_trait_in_assoc_type`). Also re-exported as

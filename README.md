@@ -4,7 +4,7 @@ TLS 1.3 for [Open Gensokyo Network](https://github.com/opengensokyonet), adminis
 
 `kasen` provides TLS 1.3 handshake messages, extensions, a type-state key schedule, client and server handshakes for both QUIC and record transports, an authenticated TLS 1.3 record stream over `nitori_io`, and OS-native server certificate verification. In the Open Gensokyo Network stack, it supplies the TLS 1.3 layer shared by QUIC, HTTP/1.1, and HTTP/2.
 
-> **Early preview (`0.1.0-alpha.1`):** All crates in this repository are experimental preview releases. Public APIs and feature sets may change before stability. Nightly Rust is required (see [Development](#development)).
+> **Early preview (`0.1.0-alpha.2`):** All crates in this repository are experimental preview releases. Public APIs and feature sets may change before stability. Nightly Rust is required (see [Development](#development)).
 
 Source: [opengensokyonet/kasen](https://github.com/opengensokyonet/kasen).
 
@@ -28,28 +28,28 @@ Add the umbrella crate with default features (`std`, `handshake`, `record`):
 
 ```toml
 [dependencies]
-kasen = "0.1.0-alpha.1"
+kasen = "0.1.0-alpha.2"
 ```
 
 To enable OS-native server certificate verification on Linux, Windows, or macOS:
 
 ```toml
 [dependencies]
-kasen = { version = "0.1.0-alpha.1", features = ["platform-verifier"] }
+kasen = { version = "0.1.0-alpha.2", features = ["platform-verifier"] }
 ```
 
 For `no_std + alloc` environments (handshake and record layer without `std`):
 
 ```toml
 [dependencies]
-kasen = { version = "0.1.0-alpha.1", default-features = false, features = ["record"] }
+kasen = { version = "0.1.0-alpha.2", default-features = false, features = ["record"] }
 ```
 
 Or depend on an individual crate directly:
 
 ```toml
 [dependencies]
-kasen_handshake = { version = "0.1.0-alpha.1", default-features = false }
+kasen_handshake = { version = "0.1.0-alpha.2", default-features = false }
 ```
 
 ## Quick start
@@ -60,20 +60,20 @@ For HTTPS over `TlsStream`, negotiate `http/1.1` and hand the stream to [`kyouko
 
 The transport must implement `Read<Metadata = ()> + Write<(), Report = ()> + Flush` on its receiver family. TLS splits and combines byte segments and interleaves control records, so transport metadata and reports cannot be matched to individual plaintext reads and writes.
 
-When building against a checkout, use the same Git source and revision for direct `nitori_*` dependencies as in the [workspace manifest](Cargo.toml). Cargo treats traits from different sources as distinct types.
+Use the same version of direct `nitori_*` dependencies as in the [workspace manifest](Cargo.toml). Cargo treats traits from different sources or incompatible versions as distinct types.
 
 Direct Cargo dependencies for the client and server excerpts below:
 
 ```toml
 [dependencies]
 bytes = "1"
-kasen = { version = "0.1.0-alpha.1", features = ["platform-verifier"] }
-nitori_call = "0.1.0-alpha.2"
-nitori_crypto = "0.1.0-alpha.2"
-nitori_crypto_aws_lc = "0.1.0-alpha.2"
-nitori_io = "0.1.0-alpha.2"
-nitori_runtime = "0.1.0-alpha.2"
-nitori_sync = "0.1.0-alpha.2"
+kasen = { version = "0.1.0-alpha.2", features = ["platform-verifier"] }
+nitori_call = "0.1.0-alpha.3"
+nitori_crypto = "0.1.0-alpha.3"
+nitori_crypto_aws_lc = "0.1.0-alpha.3"
+nitori_io = "0.1.0-alpha.3"
+nitori_runtime = "0.1.0-alpha.3"
+nitori_sync = "0.1.0-alpha.3"
 ```
 
 (`platform-verifier` and `nitori_runtime` are required only for `PlatformVerifier` on the client side; server-only code needs only default `kasen` features.)
@@ -277,8 +277,6 @@ where
 ```
 
 ### Key schedule state transitions (`kasen::handshake::schedule`)
-
-This example uses the source tree API. The published `kasen_handshake 0.1.0-alpha.1` returns a tuple from the server's `server_finished()`. In this checkout, use the `main`, `finished`, and `one_rtt_send` fields of `schedule::ServerFinishedToSend`.
 
 **Conceptual example** — this illustrates only the compile-time transition order enforced by `kasen::handshake::schedule`, not a complete handshake. Each step consumes the previous secret and carries the running transcript hash: in a real handshake, the caller feeds every sent or received handshake message verbatim into the transcript (`server_hello_bytes` is the exact encoded `ServerHello` message, and intermediate messages such as `EncryptedExtensions`, `Certificate`, and `CertificateVerify` are added via `add` before calling `server_finished` / `client_finished`; see [`crates/kasen_handshake/src/schedule.rs`](crates/kasen_handshake/src/schedule.rs)):
 

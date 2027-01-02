@@ -2,7 +2,7 @@
 
 TLS 1.3 handshake messages, extensions, type-state key schedule, certificate verification, and client/server handshakes shared by QUIC and TLS record transports.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Requires nightly Rust (`impl_trait_in_assoc_type`). Also re-exported as `kasen::handshake` from [`kasen`](https://docs.rs/kasen).
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Requires nightly Rust (`impl_trait_in_assoc_type`). Also re-exported as `kasen::handshake` from [`kasen`](https://docs.rs/kasen).
 
 ## Role in the TLS stack
 
@@ -25,14 +25,14 @@ Default features (`std`, enabling `clock::SystemClock` and `std` support in `byt
 
 ```toml
 [dependencies]
-kasen_handshake = "0.1.0-alpha.1"
+kasen_handshake = "0.1.0-alpha.2"
 ```
 
 For `no_std + alloc` targets (checked in CI on `x86_64-unknown-none`, which provides 64-bit atomics):
 
 ```toml
 [dependencies]
-kasen_handshake = { version = "0.1.0-alpha.1", default-features = false }
+kasen_handshake = { version = "0.1.0-alpha.2", default-features = false }
 ```
 
 ## Configuration and certificate verification entry points
@@ -73,8 +73,6 @@ Before reading or writing any bytes, both `client::handshake` and `server::hands
 Handshake-time client certificate authentication is available over record transports (`client::handshake::record_handshake_with_auth` and `server::handshake::record_handshake_with_auth`, wrapped by `kasen_record`). Configuring a client identity or server client-auth policy disables PSK resumption on that side because session tickets do not bind client identities.
 
 ### Type-state key schedule
-
-This example uses the source tree API. The published `kasen_handshake 0.1.0-alpha.1` returns a tuple from the server's `server_finished()`. In this checkout, use the `main`, `finished`, and `one_rtt_send` fields of `schedule::ServerFinishedToSend`.
 
 **Conceptual example** — `schedule` enforces TLS 1.3 key derivation order at compile time: each transition consumes the prior secret and carries the running transcript hash. In a real handshake, every sent or received message must be added verbatim (`server_hello_bytes` is the exact encoded `ServerHello`, and subsequent handshake messages are fed via `add` before `server_finished` / `client_finished`):
 

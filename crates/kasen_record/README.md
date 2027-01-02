@@ -2,7 +2,7 @@
 
 TLS 1.3 record framing, encryption, PSK resumption, opt-in byte-limited 0-RTT early data, opt-in handshake-time client authentication (mTLS), key updates, and orderly half-close over `nitori_io`.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` and forbids `unsafe` code. Nightly Rust (`nightly-2026-12-22`) is required through `kasen_handshake`. Also re-exported as `kasen::record` from [`kasen`](https://docs.rs/kasen).
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Builds in `no_std` environments with `alloc` and forbids `unsafe` code. Nightly Rust (`nightly-2026-12-22`) is required through `kasen_handshake`. Also re-exported as `kasen::record` from [`kasen`](https://docs.rs/kasen).
 
 ## Installation
 
@@ -11,13 +11,13 @@ Direct dependencies for the client integration excerpt below:
 ```toml
 [dependencies]
 bytes = "1"
-kasen_handshake = "0.1.0-alpha.1"
-kasen_record = "0.1.0-alpha.1"
-nitori_call = "0.1.0-alpha.2"
-nitori_crypto = "0.1.0-alpha.2"
-nitori_crypto_aws_lc = "0.1.0-alpha.2"
-nitori_io = "0.1.0-alpha.2"
-nitori_sync = "0.1.0-alpha.2"
+kasen_handshake = "0.1.0-alpha.2"
+kasen_record = "0.1.0-alpha.2"
+nitori_call = "0.1.0-alpha.3"
+nitori_crypto = "0.1.0-alpha.3"
+nitori_crypto_aws_lc = "0.1.0-alpha.3"
+nitori_io = "0.1.0-alpha.3"
+nitori_sync = "0.1.0-alpha.3"
 ```
 
 For `no_std + alloc`, disable default features on `kasen_handshake` (`default-features = false`) and supply a custom `Clock` and `RefCellSynchronization` instead of `SystemClock` and `MutexSynchronization`.

@@ -2,7 +2,7 @@
 
 OS-native TLS server certificate chain verification for `kasen_handshake` using system trust policies on Linux, Windows, and macOS.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Requires `std`, supports Linux, Windows, and macOS only (other targets fail to compile), and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`) on Windows and macOS (and transitively through `kasen_handshake`). Also re-exported as `kasen::platform_verifier` from [`kasen`](https://docs.rs/kasen) when the `platform-verifier` feature is enabled.
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Requires `std`, supports Linux, Windows, and macOS only (other targets fail to compile), and requires nightly Rust (`nightly-2026-12-22`, `impl_trait_in_assoc_type`) on Windows and macOS (and transitively through `kasen_handshake`). Also re-exported as `kasen::platform_verifier` from [`kasen`](https://docs.rs/kasen) when the `platform-verifier` feature is enabled.
 
 ## Platform behavior
 
@@ -18,12 +18,12 @@ Direct dependencies for the builder excerpt below:
 
 ```toml
 [dependencies]
-kasen_platform_verifier = "0.1.0-alpha.1"
-nitori_crypto = "0.1.0-alpha.2"
-nitori_runtime = "0.1.0-alpha.2"
+kasen_platform_verifier = "0.1.0-alpha.2"
+nitori_crypto = "0.1.0-alpha.3"
+nitori_runtime = "0.1.0-alpha.3"
 ```
 
-When constructing a verifier with the AWS-LC cryptographic backend, also add `nitori_crypto_aws_lc = "0.1.0-alpha.2"` and pass `nitori_crypto_aws_lc::AwsLcBackend`.
+When constructing a verifier with the AWS-LC cryptographic backend, also add `nitori_crypto_aws_lc = "0.1.0-alpha.3"` and pass `nitori_crypto_aws_lc::AwsLcBackend`.
 
 ## Quick start
 

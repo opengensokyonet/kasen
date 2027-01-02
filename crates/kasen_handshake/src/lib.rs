@@ -1,7 +1,7 @@
 //! TLS 1.3 handshake messages, extensions, key schedule, and client/server
 //! handshakes for QUIC and TLS record streams.
 //!
-//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! **Early preview (`0.1.0-alpha.2`):** Experimental API that may change
 //! before stability. Requires nightly Rust (`impl_trait_in_assoc_type`).
 //! Also re-exported as `kasen::handshake` from the [`kasen`](https://docs.rs/kasen)
 //! umbrella crate.

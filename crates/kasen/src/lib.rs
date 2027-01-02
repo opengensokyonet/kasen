@@ -6,7 +6,7 @@
 //! on the individual crates (`kasen_handshake`, `kasen_record`,
 //! `kasen_platform_verifier`) directly to minimize dependency edges.
 //!
-//! **Early preview (`0.1.0-alpha.1`):** APIs are experimental and may change
+//! **Early preview (`0.1.0-alpha.2`):** APIs are experimental and may change
 //! before stability. Nightly Rust (`nightly-2026-12-22`) is required for crates
 //! that use `impl_trait_in_assoc_type`.
 //!
@@ -52,7 +52,7 @@
 //! `close_notify` EOF. Requires the `record` and `platform-verifier` features
 //! plus `bytes` (`1`), `nitori_call`, `nitori_crypto`,
 //! `nitori_crypto_aws_lc`, `nitori_io`, `nitori_runtime`, and `nitori_sync`
-//! (`0.1.0-alpha.2`).
+//! (`0.1.0-alpha.3`).
 //!
 //! ```rust,ignore
 //! use std::{hash::RandomState, pin::Pin, sync::Arc, time::Duration};
@@ -157,7 +157,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! kasen = { version = "0.1.0-alpha.1", default-features = false, features = ["record"] }
+//! kasen = { version = "0.1.0-alpha.2", default-features = false, features = ["record"] }
 //! ```
 
 #![no_std]

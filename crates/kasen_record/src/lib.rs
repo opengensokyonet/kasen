@@ -2,7 +2,7 @@
 //! TLS 1.3 record framing, encryption, and authenticated byte streams over
 //! `nitori_io`.
 //!
-//! **Early preview (`0.1.0-alpha.1`):** Experimental API that may change
+//! **Early preview (`0.1.0-alpha.2`):** Experimental API that may change
 //! before stability. Also re-exported as `kasen::record` from the
 //! [`kasen`](https://docs.rs/kasen) umbrella crate.
 //!

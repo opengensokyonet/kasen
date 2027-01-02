@@ -4,7 +4,7 @@ TLS 1.3 handshake, record streams, and OS-native certificate verification for [O
 
 `kasen` is a thin umbrella crate re-exporting the modular `kasen_*` subcrates behind Cargo features.
 
-> **Early preview (`0.1.0-alpha.1`):** Experimental preview release. Public APIs may change before stability. Nightly Rust (`nightly-2026-12-22`) is required.
+> **Early preview (`0.1.0-alpha.2`):** Experimental preview release. Public APIs may change before stability. Nightly Rust (`nightly-2026-12-22`) is required.
 
 ## Feature flags
 
@@ -21,21 +21,21 @@ Default features (`std`, `handshake`, `record`):
 
 ```toml
 [dependencies]
-kasen = "0.1.0-alpha.1"
+kasen = "0.1.0-alpha.2"
 ```
 
 With OS-native server certificate verification (Linux, Windows, macOS):
 
 ```toml
 [dependencies]
-kasen = { version = "0.1.0-alpha.1", features = ["platform-verifier"] }
+kasen = { version = "0.1.0-alpha.2", features = ["platform-verifier"] }
 ```
 
 For `no_std + alloc` without `std`:
 
 ```toml
 [dependencies]
-kasen = { version = "0.1.0-alpha.1", default-features = false, features = ["record"] }
+kasen = { version = "0.1.0-alpha.2", default-features = false, features = ["record"] }
 ```
 
 ## Choosing `kasen` vs subcrates
@@ -51,13 +51,13 @@ Use `kasen` when you want a single dependency with feature flags. Depend directl
 ```toml
 [dependencies]
 bytes = "1"
-kasen = { version = "0.1.0-alpha.1", features = ["platform-verifier"] }
-nitori_call = "0.1.0-alpha.2"
-nitori_crypto = "0.1.0-alpha.2"
-nitori_crypto_aws_lc = "0.1.0-alpha.2"
-nitori_io = "0.1.0-alpha.2"
-nitori_runtime = "0.1.0-alpha.2"
-nitori_sync = "0.1.0-alpha.2"
+kasen = { version = "0.1.0-alpha.2", features = ["platform-verifier"] }
+nitori_call = "0.1.0-alpha.3"
+nitori_crypto = "0.1.0-alpha.3"
+nitori_crypto_aws_lc = "0.1.0-alpha.3"
+nitori_io = "0.1.0-alpha.3"
+nitori_runtime = "0.1.0-alpha.3"
+nitori_sync = "0.1.0-alpha.3"
 ```
 
 This negotiates a custom ALPN (`example/echo`), exchanges a fixed 4-byte `ping`/`pong` message using `read_exact` (a single `read` returns only one available segment rather than a whole message), and confirms mutual `close_notify` EOF:

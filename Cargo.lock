@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "kasen"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "kasen_handshake",
  "kasen_platform_verifier",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "kasen_handshake"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bytes",
  "hashbrown",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "kasen_platform_verifier"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "kasen_record"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -228,8 +228,9 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "nitori_bytes"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98e37c8d39f467c597015953664ab095837f11ada1c5836c20b7356d66b35340"
 dependencies = [
  "bytes",
  "nitori_snafu",
@@ -237,8 +238,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71c1d87bd0c7ea61d02010105dfe6f36f6882bc1d409a4426d9825263feea390"
 dependencies = [
  "bytes",
  "futures-core",
@@ -249,8 +251,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call_macros"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29b40d1b15bb1fdcd12c8f7283ac55af3036bec5bffe0b2de0dcbdbacf16f553"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -259,13 +262,15 @@ dependencies = [
 
 [[package]]
 name = "nitori_clock"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98a40f92758541d08e69d2859dbc60334e5e53e30345639953075e3c8083b642"
 
 [[package]]
 name = "nitori_crypto"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90cdb497581631131cada8e230b0d9dc560e8e2979e27a09528746ce63ccebff"
 dependencies = [
  "nitori_snafu",
  "smallvec",
@@ -274,8 +279,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_crypto_aws_lc"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7e50c7faea6cb4fd28c720ce07c9bb22798f7e56c8464c1e09c99847aa1a66"
 dependencies = [
  "aws-lc-rs",
  "nitori_crypto",
@@ -285,8 +291,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_io"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25289acc58d9906a4c5f5b102751b40991cbe763df982baba2de62ba46476de9"
 dependencies = [
  "bytes",
  "futures-io",
@@ -297,8 +304,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_runtime"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fc82e4b4b8b9745cc8cba1979ddd7fc98efa33f4e97b9771853fb2157936d50"
 dependencies = [
  "nitori_clock",
  "nitori_snafu",
@@ -327,8 +335,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_sync"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a44a4671af7b680aa2d7d79043c10f2d62c6e841d40fdc69ff2a6356486ed59f"
 
 [[package]]
 name = "num-conv"
